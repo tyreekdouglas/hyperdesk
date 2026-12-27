@@ -1,0 +1,827 @@
+//! HTTP + WebSocket Host Server for HyperDesk.
+//! Handles static Web UI delivery, REST info endpoint, WebSocket upgrades,
+//! authentication, screen streaming, input injection, PTY, files, clipboard, audio & telemetry.
+
+use crate::audio::AudioStreamer;
+use crate::auth::{self, RateLimiter};
+use crate::capture::{CodecMode, ScreenCapturer};
+use crate::clipboard::ClipboardManager;
+use crate::files::FileManager;
+use crate::input::InputInjector;
+use crate::protocol::{ClientMsg, Permissions, ServerMsg};
+use crate::pty::PtyManager;
+use crate::devices::DeviceDirectory;
+use crate::rdp::{self, ApiTokens, RdpManager, RdpProfile};
+use crate::relay::{self, RelayRegistry};
+use crate::telemetry::TelemetryCollector;
+use crate::ws::{self, WsMessage};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const APP_JS: &str = include_str!("../web/app.js");
+
+#[derive(Clone)]
+pub struct HostConfig {
+    pub device_id: String,
+    pub hostname: String,
+    pub secret: String,
+    pub display: Option<String>,
+    pub permissions: Permissions,
+    pub relay_registry: RelayRegistry,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub rdp: Arc<RdpManager>,
+    pub api_tokens: Arc<ApiTokens>,
+    pub devices: Arc<DeviceDirectory>,
+    pub hub_key: Option<String>,
+    pub alias: Option<String>,
+}
+
+pub async fn run_server(bind: &str, cfg: HostConfig) -> std::io::Result<()> {
+    let listener = TcpListener::bind(bind).await?;
+    println!("[HyperDesk] Listening on http://{}", bind);
+    println!("[HyperDesk] Device ID: {}", cfg.device_id);
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let cfg_clone = cfg.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_connection(stream, peer, cfg_clone).await {
+                let msg = e.to_string();
+                if !msg.contains("Broken pipe") && !msg.contains("Connection reset") {
+                    eprintln!("[HyperDesk] Connection {} error: {}", peer, msg);
+                }
+            }
+        });
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    cfg: HostConfig,
+) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    // Read the HTTP request byte-by-byte instead of through a BufReader: buffered
+    // bytes that arrive together with the headers (e.g. the first WebSocket frame an
+    // agent sends right after the 101) must not be discarded when the reader is dropped.
+    let mut stream = stream;
+    let mut request_line = String::new();
+    if read_line_slow(&mut stream, &mut request_line).await? == 0 {
+        return Ok(());
+    }
+
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let full_path = parts[1];
+    let path = full_path.split('?').next().unwrap_or("/");
+    let query = full_path.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+    let mut is_ws = false;
+    let mut ws_key = String::new();
+    let mut content_length: usize = 0;
+    let mut auth_header = String::new();
+    let mut host_header = String::new();
+    let mut hub_key_header = String::new();
+
+    loop {
+        let mut line = String::new();
+        let n = read_line_slow(&mut stream, &mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "upgrade" && val.eq_ignore_ascii_case("websocket") {
+                is_ws = true;
+            } else if kl == "sec-websocket-key" {
+                ws_key = val.to_string();
+            } else if kl == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0).min(1_048_576);
+            } else if kl == "authorization" {
+                auth_header = val.to_string();
+            } else if kl == "host" {
+                host_header = val.to_string();
+            } else if kl == "x-hyperdesk-hub-key" {
+                hub_key_header = val.to_string();
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        stream.read_exact(&mut body).await?;
+    }
+
+    if is_ws && !ws_key.is_empty() {
+        // Validate relay-host registrations before completing the WebSocket upgrade so
+        // agents get a clear rejection instead of a silent close after a 101.
+        let mut relay_host_id: Option<String> = None;
+        if let Some(dev_id) = path.strip_prefix("/relay/host/") {
+            let dev_id = crate::devices::percent_decode(dev_id.trim_end_matches('/'));
+            let key_ok = match cfg.hub_key {
+                Some(ref expected) => {
+                    rdp::constant_time_eq(hub_key_header.trim().as_bytes(), expected.as_bytes())
+                }
+                None => true,
+            };
+            if !key_ok {
+                write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"type":"auth_error","message":"Invalid hub key"}"#).await?;
+                return Ok(());
+            }
+            if dev_id.is_empty() || dev_id == cfg.device_id {
+                write_http(&mut stream, "400 Bad Request", "application/json", br#"{"type":"auth_error","message":"Invalid device id"}"#).await?;
+                return Ok(());
+            }
+            relay_host_id = Some(dev_id);
+        }
+
+        let accept = ws::compute_accept_key(&ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {}\r\n\r\n",
+            accept
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+
+        if let Some(dev_id) = relay_host_id {
+            let q = crate::devices::parse_query(query);
+            let hostname = q.get("hostname").cloned().unwrap_or_default();
+            let os = q.get("os").cloned().unwrap_or_default();
+            let alias = q.get("alias").cloned().unwrap_or_default();
+            let ip = peer.ip().to_string();
+            println!(
+                "[Hub] Device registering: {} ({})",
+                dev_id,
+                if alias.is_empty() { &hostname } else { &alias }
+            );
+            cfg.devices.mark_online(&dev_id, hostname, os, alias, ip);
+            relay::handle_relay_host(stream, dev_id.clone(), cfg.relay_registry).await;
+            cfg.devices.mark_offline(&dev_id);
+            println!("[Hub] Device disconnected: {}", dev_id);
+            return Ok(());
+        }
+        if let Some(dev_id) = path.strip_prefix("/relay/view/") {
+            relay::handle_relay_viewer(stream, crate::devices::percent_decode(dev_id.trim_end_matches('/')), cfg.relay_registry).await;
+            return Ok(());
+        }
+
+        handle_ws_session(stream, peer.ip(), cfg).await;
+        return Ok(());
+    }
+
+    let bearer = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if method == "POST" {
+        match path {
+            "/api/login" => {
+                if cfg.rate_limiter.is_blocked(peer.ip()) {
+                    write_http(&mut stream, "429 Too Many Requests", "application/json", br#"{"ok":false,"error":"Too many attempts. Wait 30s."}"#).await?;
+                    return Ok(());
+                }
+                let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let pw = body_json.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                if !cfg.secret.is_empty() && rdp::constant_time_eq(pw.as_bytes(), cfg.secret.as_bytes()) {
+                    cfg.rate_limiter.record_success(peer.ip());
+                    let token = cfg.api_tokens.issue();
+                    let resp = json!({ "ok": true, "token": token }).to_string();
+                    write_http(&mut stream, "200 OK", "application/json", resp.as_bytes()).await?;
+                } else {
+                    cfg.rate_limiter.record_failure(peer.ip());
+                    write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Invalid host password"}"#).await?;
+                }
+                return Ok(());
+            }
+            "/api/rdp" => {
+                if !cfg.api_tokens.valid(&bearer) {
+                    write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                    return Ok(());
+                }
+                let req: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let resp = json!({"ok": false, "error": format!("Invalid JSON: {}", e)}).to_string();
+                        write_http(&mut stream, "400 Bad Request", "application/json", resp.as_bytes()).await?;
+                        return Ok(());
+                    }
+                };
+                let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = handle_rdp_action(&cfg, action, &req).await;
+                let status = if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
+                write_http(&mut stream, status, "application/json", resp.to_string().as_bytes()).await?;
+                return Ok(());
+            }
+            "/api/devices" => {
+                if !cfg.api_tokens.valid(&bearer) {
+                    write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                    return Ok(());
+                }
+                let req: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let resp = json!({"ok": false, "error": format!("Invalid JSON: {}", e)}).to_string();
+                        write_http(&mut stream, "400 Bad Request", "application/json", resp.as_bytes()).await?;
+                        return Ok(());
+                    }
+                };
+                let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = handle_device_action(&cfg, action, &req);
+                let status = if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
+                write_http(&mut stream, status, "application/json", resp.to_string().as_bytes()).await?;
+                return Ok(());
+            }
+            _ => {
+                write_http(&mut stream, "404 Not Found", "text/plain", b"Not Found").await?;
+                return Ok(());
+            }
+        }
+    }
+
+    if method != "GET" {
+        write_http(&mut stream, "405 Method Not Allowed", "text/plain", b"Method Not Allowed").await?;
+        return Ok(());
+    }
+
+    match path {
+        "/" | "/index.html" => {
+            write_http(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await?;
+        }
+        "/style.css" => {
+            write_http(&mut stream, "200 OK", "text/css; charset=utf-8", STYLE_CSS.as_bytes()).await?;
+        }
+        "/app.js" => {
+            write_http(&mut stream, "200 OK", "application/javascript; charset=utf-8", APP_JS.as_bytes()).await?;
+        }
+        "/health" => {
+            write_http(&mut stream, "200 OK", "application/json", br#"{"status":"ok"}"#).await?;
+        }
+        "/api/info" => {
+            let x11_ok = crate::x11_ffi::get_x11().is_some();
+            let display = cfg
+                .display
+                .clone()
+                .or_else(|| std::env::var("DISPLAY").ok())
+                .unwrap_or_default();
+            let body = json!({
+                "device_id": cfg.device_id,
+                "hostname": cfg.hostname,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "version": env!("CARGO_PKG_VERSION"),
+                "display": display,
+                "x11_loaded": x11_ok,
+                "rdp_client": rdp::find_freerdp(),
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
+        }
+        "/api/devices" => {
+            let authed = cfg.api_tokens.valid(&bearer);
+            let local_alias = cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone());
+            let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+            let mut list = cfg.devices.list(Some((
+                cfg.device_id.clone(),
+                cfg.hostname.clone(),
+                os,
+                local_alias,
+            )));
+            if !authed {
+                for d in list.iter_mut() {
+                    d.ip.clear();
+                }
+            }
+            let body = json!({
+                "ok": true,
+                "devices": list,
+                "local_id": cfg.device_id,
+                "hub_url": public_base_url(&host_header),
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
+        }
+        "/api/hub" => {
+            if !cfg.api_tokens.valid(&bearer) {
+                write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                return Ok(());
+            }
+            let base = public_base_url(&host_header);
+            let key = cfg.hub_key.clone().unwrap_or_default();
+            let cmd = format!(
+                "hyperdesk host --relay {} --hub-key {} --alias \"<device-name>\"",
+                base, key
+            );
+            let body = json!({
+                "ok": true,
+                "hub_url": base,
+                "hub_key": key,
+                "device_id": cfg.device_id,
+                "alias": cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone()),
+                "register_command": cmd,
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
+        }
+        "/api/agent" => {
+            if !cfg.api_tokens.valid(&bearer) {
+                write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                return Ok(());
+            }
+            let exe = std::env::current_exe().ok();
+            match exe.and_then(|p| std::fs::read(p).ok()) {
+                Some(bytes) => {
+                    write_http(&mut stream, "200 OK", "application/octet-stream", &bytes).await?;
+                }
+                None => {
+                    write_http(&mut stream, "500 Internal Server Error", "application/json", br#"{"ok":false,"error":"Cannot read agent binary"}"#).await?;
+                }
+            }
+        }
+        "/api/rdp" => {
+            if !cfg.api_tokens.valid(&bearer) {
+                write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                return Ok(());
+            }
+            let (profiles, active) = cfg.rdp.list();
+            let body = json!({
+                "ok": true,
+                "profiles": profiles,
+                "active": active,
+                "freerdp": rdp::find_freerdp(),
+                "display": cfg.display.clone().or_else(|| std::env::var("DISPLAY").ok()),
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
+        }
+        _ => {
+            write_http(&mut stream, "404 Not Found", "text/plain", b"Not Found").await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn public_base_url(host_header: &str) -> String {
+    if let Ok(v) = std::env::var("HYPERDESK_PUBLIC_URL") {
+        let v = v.trim().trim_end_matches('/');
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    let h = host_header.trim();
+    if h.is_empty() {
+        return "http://127.0.0.1:7900".to_string();
+    }
+    if h.starts_with("localhost") || h.starts_with("127.0.0.1") {
+        format!("http://{}", h)
+    } else {
+        format!("https://{}", h)
+    }
+}
+
+fn handle_device_action(cfg: &HostConfig, action: &str, req: &Value) -> Value {
+    let local_alias = cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone());
+    let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+    let list_now = |cfg: &HostConfig| -> Vec<crate::devices::PublicDevice> {
+        cfg.devices.list(Some((
+            cfg.device_id.clone(),
+            cfg.hostname.clone(),
+            os.clone(),
+            local_alias.clone(),
+        )))
+    };
+    match action {
+        "create" => {
+            let alias = req.get("alias").and_then(|v| v.as_str()).unwrap_or("");
+            let id_opt = req.get("device_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !id_opt.is_empty() {
+                let id = id_opt.to_string();
+                cfg.devices.mark_online(&id, String::new(), String::new(), alias.to_string(), String::new());
+                cfg.devices.mark_offline(&id);
+                return json!({"ok": true, "device": {"device_id": id, "alias": alias}, "devices": list_now(cfg)});
+            }
+            match cfg.devices.create(alias) {
+                Ok(d) => json!({"ok": true, "device": d, "devices": list_now(cfg)}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "delete" => {
+            let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id == cfg.device_id {
+                return json!({"ok": false, "error": "Cannot remove the local hub host"});
+            }
+            let removed = cfg.devices.delete(id);
+            json!({"ok": removed, "removed": removed, "devices": list_now(cfg), "error": if removed { Value::Null } else { json!("Device not found") }})
+        }
+        "rename" => {
+            let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let alias = req.get("alias").and_then(|v| v.as_str()).unwrap_or("");
+            let ok = cfg.devices.rename(id, alias);
+            json!({"ok": ok, "devices": list_now(cfg), "error": if ok { Value::Null } else { json!("Device not found") }})
+        }
+        _ => json!({"ok": false, "error": format!("Unknown action: {}", action)}),
+    }
+}
+
+async fn handle_rdp_action(cfg: &HostConfig, action: &str, req: &Value) -> Value {
+    match action {
+        "save" => {
+            let input: RdpProfile = match req.get("profile").cloned() {
+                Some(v) => match serde_json::from_value(v) {
+                    Ok(p) => p,
+                    Err(e) => return json!({"ok": false, "error": format!("Invalid profile: {}", e)}),
+                },
+                None => return json!({"ok": false, "error": "Missing profile"}),
+            };
+            match cfg.rdp.save(input) {
+                Ok(p) => {
+                    let (profiles, active) = cfg.rdp.list();
+                    json!({"ok": true, "profile": p.public(), "profiles": profiles, "active": active})
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "delete" => {
+            let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let removed = cfg.rdp.delete(id);
+            let (profiles, active) = cfg.rdp.list();
+            json!({"ok": removed, "removed": removed, "profiles": profiles, "active": active, "error": if removed { Value::Null } else { json!("Profile not found") }})
+        }
+        "launch" => {
+            let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match cfg.rdp.launch(id).await {
+                Ok(sess) => {
+                    let (profiles, active) = cfg.rdp.list();
+                    json!({"ok": true, "session": sess, "profiles": profiles, "active": active})
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "stop" => {
+            let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match cfg.rdp.stop(id) {
+                Ok(msg) => {
+                    let (profiles, active) = cfg.rdp.list();
+                    json!({"ok": true, "message": msg, "profiles": profiles, "active": active})
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "test" => {
+            let host = req.get("host").and_then(|v| v.as_str()).unwrap_or("");
+            let port = req.get("port").and_then(|v| v.as_u64()).unwrap_or(3389) as u16;
+            match cfg.rdp.test(host, port).await {
+                Ok(ms) => json!({"ok": true, "latency_ms": ms, "message": format!("TCP port reachable ({} ms)", ms)}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        _ => json!({"ok": false, "error": format!("Unknown action: {}", action)}),
+    }
+}
+
+/// Read a single CRLF/LF-terminated line one byte at a time so no extra bytes are
+/// consumed from the socket beyond the line terminator.
+async fn read_line_slow(stream: &mut TcpStream, out: &mut String) -> std::io::Result<usize> {
+    let mut buf = [0u8; 1];
+    let mut total = 0usize;
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(total);
+        }
+        total += n;
+        out.push(buf[0] as char);
+        if buf[0] == b'\n' || out.len() > 8192 {
+            return Ok(total);
+        }
+    }
+}
+
+async fn write_http(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    peer_ip: std::net::IpAddr,
+    cfg: HostConfig,
+) {
+    if cfg.rate_limiter.is_blocked(peer_ip) {
+        let err = ServerMsg::AuthError {
+            message: "Too many failed attempts. Try again in 30s.".to_string(),
+        };
+        let _ = ws::write_text(&mut stream, &serde_json::to_string(&err).unwrap()).await;
+        return;
+    }
+
+    let nonce = auth::generate_nonce();
+    let challenge = ServerMsg::AuthChallenge {
+        nonce: nonce.clone(),
+        device_id: cfg.device_id.clone(),
+        hostname: cfg.hostname.clone(),
+        os: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+    };
+    if ws::write_text(&mut stream, &serde_json::to_string(&challenge).unwrap())
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    // Wait for Auth message
+    let mut authed = false;
+    while let Ok(Some(msg)) = ws::read_frame(&mut stream).await {
+        match msg {
+            WsMessage::Text(txt) => {
+                if let Ok(ClientMsg::Auth { response, client_name }) = serde_json::from_str(&txt) {
+                    if auth::verify_hmac_response(&cfg.secret, &nonce, &response) {
+                        cfg.rate_limiter.record_success(peer_ip);
+                        println!(
+                            "[HyperDesk] Authenticated viewer {} ({})",
+                            peer_ip,
+                            client_name.unwrap_or_else(|| "WebClient".to_string())
+                        );
+                        authed = true;
+                        break;
+                    } else {
+                        cfg.rate_limiter.record_failure(peer_ip);
+                        let err = ServerMsg::AuthError {
+                            message: "Invalid password or PIN".to_string(),
+                        };
+                        let _ = ws::write_text(&mut stream, &serde_json::to_string(&err).unwrap()).await;
+                        return;
+                    }
+                }
+            }
+            WsMessage::Close => return,
+            _ => {}
+        }
+    }
+
+    if !authed {
+        return;
+    }
+
+    let mut capturer = ScreenCapturer::new(cfg.display.as_deref());
+    let injector = InputInjector::new(cfg.display.as_deref());
+    let mut pty_mgr = PtyManager::new();
+    let mut file_mgr = FileManager::new();
+    let clipboard = ClipboardManager::new();
+    let mut telemetry = TelemetryCollector::new();
+    let mut audio = AudioStreamer::new();
+
+    let active_mon = capturer.active_monitor().clone();
+    let auth_ok = ServerMsg::AuthOk {
+        device_id: cfg.device_id.clone(),
+        hostname: cfg.hostname.clone(),
+        monitors: capturer.monitors().to_vec(),
+        permissions: cfg.permissions.clone(),
+        screen_w: active_mon.width,
+        screen_h: active_mon.height,
+    };
+    if ws::write_text(&mut stream, &serde_json::to_string(&auth_ok).unwrap())
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let (bin_tx, mut bin_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (txt_tx, mut txt_rx) = mpsc::channel::<String>(64);
+
+    let mut target_fps: u8 = 30;
+    let mut quality: u8 = 72;
+    let mut codec_mode = CodecMode::Auto;
+    let mut privacy_mode = false;
+
+    let mut frame_interval = tokio::time::interval(Duration::from_millis(1000 / target_fps as u64));
+    frame_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut cursor_interval = tokio::time::interval(Duration::from_millis(25));
+    cursor_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut telemetry_interval = tokio::time::interval(Duration::from_secs(1));
+    telemetry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut frames_sent_sec: u32 = 0;
+    let mut bytes_sent_sec: usize = 0;
+    let mut last_dirty: usize = 0;
+    let mut last_stat_time = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = frame_interval.tick() => {
+                if !privacy_mode {
+                    if let Some((pkt, dirty)) = capturer.capture_frame(codec_mode, quality) {
+                        bytes_sent_sec += pkt.len();
+                        frames_sent_sec += 1;
+                        last_dirty = dirty;
+                        if ws::write_binary(&mut stream, &pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = cursor_interval.tick() => {
+                if let Some(cur) = capturer.capture_cursor() {
+                    if ws::write_binary(&mut stream, &cur.data).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = telemetry_interval.tick() => {
+                let dt = last_stat_time.elapsed().as_secs_f32().max(0.1);
+                let fps = frames_sent_sec as f32 / dt;
+                let bw_kbps = (bytes_sent_sec as f32 / 1024.0) / dt;
+                frames_sent_sec = 0;
+                bytes_sent_sec = 0;
+                last_stat_time = Instant::now();
+
+                let snap = telemetry.sample(fps, bw_kbps, last_dirty);
+                let msg = serde_json::to_string(&ServerMsg::Telemetry(snap)).unwrap();
+                if ws::write_text(&mut stream, &msg).await.is_err() {
+                    break;
+                }
+            }
+            Some(bin) = bin_rx.recv() => {
+                if ws::write_binary(&mut stream, &bin).await.is_err() {
+                    break;
+                }
+            }
+            Some(txt) = txt_rx.recv() => {
+                if ws::write_text(&mut stream, &txt).await.is_err() {
+                    break;
+                }
+            }
+            frame = ws::read_frame(&mut stream) => {
+                match frame {
+                    Ok(Some(WsMessage::Text(txt))) => {
+                        if let Ok(cmsg) = serde_json::from_str::<ClientMsg>(&txt) {
+                            match cmsg {
+                                ClientMsg::Ping { ts } => {
+                                    let pong = serde_json::to_string(&ServerMsg::Pong { ts }).unwrap();
+                                    let _ = txt_tx.try_send(pong);
+                                }
+                                ClientMsg::StreamConfig { fps, quality: q, codec, monitor_id, .. } => {
+                                    let new_fps = fps.clamp(1, 60);
+                                    if new_fps != target_fps {
+                                        target_fps = new_fps;
+                                        frame_interval = tokio::time::interval(Duration::from_millis((1000 / target_fps as u64).max(16)));
+                                        frame_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                    }
+                                    quality = q.clamp(15, 98);
+                                    codec_mode = CodecMode::from_str(&codec);
+                                    if let Some(mid) = monitor_id {
+                                        capturer.set_monitor(mid);
+                                    }
+                                }
+                                ClientMsg::KeyFrame => {
+                                    capturer.force_keyframe();
+                                }
+                                ClientMsg::MouseMove { x, y } if cfg.permissions.allow_input => {
+                                    let mon = capturer.active_monitor();
+                                    injector.mouse_move(mon.x + x, mon.y + y);
+                                }
+                                ClientMsg::MouseButton { button, down, x, y } if cfg.permissions.allow_input => {
+                                    let mon = capturer.active_monitor();
+                                    injector.mouse_button(button, down, mon.x + x, mon.y + y);
+                                }
+                                ClientMsg::MouseScroll { dx, dy } if cfg.permissions.allow_input => {
+                                    injector.mouse_scroll(dx, dy);
+                                }
+                                ClientMsg::KeyEvent { key, code, down } if cfg.permissions.allow_input => {
+                                    injector.key_event(&key, &code, down);
+                                }
+                                ClientMsg::TypeText { text } if cfg.permissions.allow_input => {
+                                    injector.type_text(&text);
+                                }
+                                ClientMsg::SpecialCombo { combo } if cfg.permissions.allow_input => {
+                                    injector.special_combo(&combo);
+                                }
+                                ClientMsg::ClipboardSet { text } if cfg.permissions.allow_clipboard => {
+                                    clipboard.set_text(&text);
+                                }
+                                ClientMsg::ClipboardGet if cfg.permissions.allow_clipboard => {
+                                    let text = clipboard.get_text();
+                                    let resp = serde_json::to_string(&ServerMsg::ClipboardData { text }).unwrap();
+                                    let _ = txt_tx.try_send(resp);
+                                }
+                                ClientMsg::PtyOpen { cols, rows } if cfg.permissions.allow_terminal => {
+                                    if let Some(sid) = pty_mgr.open(cols, rows, bin_tx.clone()) {
+                                        let resp = serde_json::to_string(&ServerMsg::PtyOpened { session_id: sid }).unwrap();
+                                        let _ = txt_tx.try_send(resp);
+                                    }
+                                }
+                                ClientMsg::PtyInput { session_id, data } if cfg.permissions.allow_terminal => {
+                                    pty_mgr.write(session_id, data.as_bytes());
+                                }
+                                ClientMsg::PtyResize { session_id, cols, rows } if cfg.permissions.allow_terminal => {
+                                    pty_mgr.resize(session_id, cols, rows);
+                                }
+                                ClientMsg::PtyClose { session_id } if cfg.permissions.allow_terminal => {
+                                    pty_mgr.close(session_id);
+                                    let resp = serde_json::to_string(&ServerMsg::PtyClosed { session_id }).unwrap();
+                                    let _ = txt_tx.try_send(resp);
+                                }
+                                ClientMsg::FileList { path } if cfg.permissions.allow_files => {
+                                    let resp = serde_json::to_string(&file_mgr.list_dir(&path)).unwrap();
+                                    let _ = txt_tx.try_send(resp);
+                                }
+                                ClientMsg::FileDownload { transfer_id, path } if cfg.permissions.allow_files => {
+                                    file_mgr.start_download(transfer_id, path, bin_tx.clone());
+                                }
+                                ClientMsg::FileUploadStart { transfer_id, path, .. } if cfg.permissions.allow_files => {
+                                    let resp = serde_json::to_string(&file_mgr.upload_start(transfer_id, &path)).unwrap();
+                                    let _ = txt_tx.try_send(resp);
+                                }
+                                ClientMsg::FileUploadChunk { transfer_id, data_b64, is_last } if cfg.permissions.allow_files => {
+                                    if let Some(res) = file_mgr.upload_chunk(transfer_id, &data_b64, is_last) {
+                                        let _ = txt_tx.try_send(serde_json::to_string(&res).unwrap());
+                                    }
+                                }
+                                ClientMsg::FileMkdir { path } if cfg.permissions.allow_files => {
+                                    let resp = serde_json::to_string(&file_mgr.mkdir(&path)).unwrap();
+                                    let _ = txt_tx.try_send(resp);
+                                }
+                                ClientMsg::FileDelete { path } if cfg.permissions.allow_files => {
+                                    let resp = serde_json::to_string(&file_mgr.delete(&path)).unwrap();
+                                    let _ = txt_tx.try_send(resp);
+                                }
+                                ClientMsg::FileRename { from, to } if cfg.permissions.allow_files => {
+                                    let resp = serde_json::to_string(&file_mgr.rename(&from, &to)).unwrap();
+                                    let _ = txt_tx.try_send(resp);
+                                }
+                                ClientMsg::AudioToggle { enabled } if cfg.permissions.allow_audio => {
+                                    if enabled {
+                                        let ok = audio.start(bin_tx.clone());
+                                        let msg = if ok { "Audio stream started" } else { "parec/PulseAudio not available" };
+                                        let notif = ServerMsg::Notification {
+                                            level: if ok { "info" } else { "warn" }.to_string(),
+                                            message: msg.to_string(),
+                                        };
+                                        let _ = txt_tx.try_send(serde_json::to_string(&notif).unwrap());
+                                    } else {
+                                        audio.stop();
+                                    }
+                                }
+                                ClientMsg::PrivacyMode { enabled } => {
+                                    privacy_mode = enabled;
+                                    if !enabled {
+                                        capturer.force_keyframe();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(Some(WsMessage::Ping(p))) => {
+                        let _ = ws::write_frame(&mut stream, 0xA, &p, false).await;
+                    }
+                    Ok(Some(WsMessage::Close)) | Ok(None) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    audio.stop();
+    println!("[HyperDesk] Session ended: {}", peer_ip);
+}

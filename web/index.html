@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HyperDesk — Remote Control & RDP Manager</title>
+  <meta name="theme-color" id="theme-color-meta" content="#0e8ee9" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("hyperdesk_theme");
+        if (t !== "dark" && t !== "light") {
+          t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        document.documentElement.dataset.theme = t;
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/style.css?v=9" />
+</head>
+<body>
+  <div id="app">
+    <!-- TeamViewer-style top navigation -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 6h10a4 4 0 0 1 0 8H10l-2.5 4H4V6z"/>
+            <path d="M15 18h5" />
+          </svg>
+        </div>
+        <span class="brand-name">HyperDesk</span>
+        <span class="brand-sub">Remote Control</span>
+      </div>
+
+      <nav class="main-nav">
+        <button id="nav-rc" class="nav-item active" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="13" rx="2"/><path d="M8 20.5h8M12 16.5v4M6 10l3-2.5M15 7.5l3 2.5-3 2.5"/></svg>
+          <span>Remote Control</span>
+        </button>
+        <button id="nav-devices" class="nav-item" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="12" height="10" rx="1.8"/><path d="M6 17.5h5M8.5 13.5v4"/><rect x="16.5" y="8.5" width="5" height="11" rx="1.5"/><path d="M18.5 16.5h1"/></svg>
+          <span>Devices</span>
+        </button>
+        <button id="nav-rdp" class="nav-item" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg>
+          <span>RDP Manager</span>
+        </button>
+      </nav>
+
+      <div id="session-tabs" class="tabs"></div>
+
+      <div class="topbar-right">
+        <button id="btn-theme" class="icon-btn theme-toggle" type="button" title="Toggle theme" aria-label="Toggle light/dark theme"></button>
+        <div class="status-pill" title="Host Engine Online">
+          <span class="pulse-dot"></span>
+          <span>Ready</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ============ LOBBY (Remote Control Home) ============ -->
+    <main id="lobby-view" class="lobby">
+      <!-- Remote Control view -->
+      <section id="rc-view" class="page-view">
+        <div class="home-hero">
+          <div class="hero-copy">
+            <div class="hero-eyebrow"><span class="hero-live-dot"></span> Secure remote workspace</div>
+            <h1>Your computers.<br><span>One beautiful workspace.</span></h1>
+            <p>Connect, control, transfer files and manage every device from a single fast, private dashboard.</p>
+            <div class="hero-highlights">
+              <span><i>✓</i> End-to-end authenticated</span>
+              <span><i>✓</i> Multi-device relay</span>
+              <span><i>✓</i> Real-time desktop</span>
+            </div>
+          </div>
+          <div class="hero-art" aria-hidden="true">
+            <div class="hero-glow"></div>
+            <div class="orbit orbit-one"></div>
+            <div class="orbit orbit-two"></div>
+            <div class="floating-chip chip-secure"><span>⌁</span> Private tunnel</div>
+            <div class="floating-chip chip-online"><span></span> Host online</div>
+            <div class="mini-window">
+              <div class="mini-window-bar"><i></i><i></i><i></i><b>HYPERDESK</b></div>
+              <div class="mini-window-body">
+                <div class="mini-sidebar"><i></i><i></i><i></i></div>
+                <div class="mini-screen">
+                  <div class="mini-screen-glow"></div>
+                  <div class="mini-screen-icon">↔</div>
+                  <div class="mini-screen-lines"><i></i><i></i><i></i></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="tv-grid">
+
+          <!-- Allow Remote Control -->
+          <section class="tv-card allow-card">
+            <div class="card-head">
+              <h2><span class="section-icon icon-cyan">◉</span> Allow Remote Control</h2>
+              <span class="chip" id="local-os-chip">LINUX</span>
+            </div>
+            <p class="card-sub">Someone can connect to this computer</p>
+
+            <div class="field-block id-block">
+              <div class="field-label"><span class="tv-id-icon">◉</span> Your ID</div>
+              <div class="id-row">
+                <span id="local-device-id" class="desk-id-value tv-id">--- --- ---</span>
+                <button id="btn-copy-id" class="icon-btn" title="Copy Host Device ID">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <div class="desk-hostname" id="local-hostname">Loading host info...</div>
+              <div class="desk-hostname" id="viewer-device-id" style="margin-top:4px; color:#0e8ee9;"></div>
+            </div>
+
+            <div class="pw-block">
+              <div class="field-label">Password</div>
+              <div class="pw-row">
+                <span class="pw-dots">••••••••••••••••</span>
+                <span class="pw-note">Unattended access configured</span>
+              </div>
+            </div>
+
+            <div class="tv-status-row">
+              <span class="tv-status-badge ready"><span class="pulse-dot"></span> Ready to connect</span>
+              <span class="tv-status-badge">Unattended Access</span>
+            </div>
+
+            <div class="desk-features">
+              <div class="feat-pill" id="feat-x11"><span class="dot cyan"></span>X11 Capture</div>
+              <div class="feat-pill"><span class="dot green"></span>Lossless Text</div>
+              <div class="feat-pill"><span class="dot purple"></span>PTY &amp; Files</div>
+              <div class="feat-pill"><span class="dot coral"></span>HMAC-SHA256</div>
+            </div>
+
+            <div class="desk-actions">
+              <button type="button" id="btn-connect-local" class="btn-secondary">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>Connect to This Host</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Control Remote Computer -->
+          <section class="tv-card control-card">
+            <div class="card-head">
+              <h2><span class="section-icon icon-violet">↗</span> Control Remote Computer</h2>
+            </div>
+            <p class="card-sub">Enter a partner address to start a remote session</p>
+
+            <form id="connect-form" class="tv-form">
+              <label class="field-block">
+                <span class="field-label">Partner ID / Remote Address</span>
+                <div class="input-wrap">
+                  <svg class="input-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                  <input id="conn-host" type="text" placeholder="manaaja.biz.id or 127.0.0.1:7900" required />
+                </div>
+              </label>
+
+              <div class="form-two">
+                <label class="field-block">
+                  <span class="field-label">Password / PIN</span>
+                  <div class="input-wrap">
+                    <svg class="input-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    <input id="conn-pass" type="password" placeholder="Password / PIN" required />
+                  </div>
+                </label>
+                <label class="field-block">
+                  <span class="field-label">Alias (optional)</span>
+                  <div class="input-wrap">
+                    <input id="conn-label" type="text" placeholder="My Server" />
+                  </div>
+                </label>
+              </div>
+
+              <div class="form-foot">
+                <label class="save-chip" title="Save to Address Book">
+                  <input id="conn-save" type="checkbox" checked />
+                  <span>Save to connections</span>
+                </label>
+                <button type="submit" class="btn-primary">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 11l19-9-9 19-2-8-8-2z"/></svg>
+                  <span>Connect</span>
+                </button>
+              </div>
+            </form>
+
+            <div class="tv-note">
+              <strong>Tip:</strong> To control this machine from another device, share the <b>Your ID</b> and password shown on the left.
+            </div>
+          </section>
+        </div>
+
+        <!-- Saved & Recent Desks -->
+        <section class="tv-card desks-panel">
+          <div class="panel-head">
+            <div>
+              <h2><span class="section-icon icon-amber">▣</span> Connections</h2>
+              <p class="muted">Click any saved connection to launch a session</p>
+            </div>
+            <span class="count-pill" id="book-count">0</span>
+          </div>
+          <div id="address-book" class="desk-cards-grid"></div>
+        </section>
+      </section>
+
+      <!-- ============ DEVICES (Multi-Device Hub) ============ -->
+      <section id="devices-view" class="page-view hidden">
+        <div class="rdp-head">
+          <div>
+            <h2>Devices</h2>
+            <p class="muted">Every computer that registered to this hub. Click a device card to control it through the relay — no port forwarding needed.</p>
+          </div>
+          <div class="rdp-head-actions">
+            <span id="dev-count-chip" class="chip">0 devices</span>
+            <button id="dev-refresh" class="btn-secondary btn-sm-pad" type="button">Refresh</button>
+            <button id="dev-add" class="btn-primary btn-sm-pad" type="button">+ Register Device</button>
+          </div>
+        </div>
+
+        <section id="dev-lock" class="tv-card rdp-lock">
+          <div class="lock-icon">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </div>
+          <h3>Unlock Device Directory</h3>
+          <p class="muted">Enter the host access password to manage registered devices.</p>
+          <form id="dev-unlock-form" class="rdp-unlock-form">
+            <div class="input-wrap">
+              <input id="dev-pw" type="password" placeholder="Host access password" required />
+            </div>
+            <button type="submit" class="btn-primary">Unlock</button>
+          </form>
+          <div id="dev-lock-err" class="form-error"></div>
+        </section>
+
+        <div id="dev-content" class="hidden">
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Register a New Host Device</h2>
+              <button id="dev-download-agent" class="btn-sm" type="button">Download agent</button>
+              <button id="dev-copy-cmd" class="btn-sm" type="button">Copy command</button>
+            </div>
+            <p class="card-sub">Run this on any computer to make it appear below with its own Device ID. It connects out to this hub automatically.</p>
+            <div class="hub-cmd-box">
+              <code id="dev-register-cmd">Loading...</code>
+            </div>
+            <div class="tv-note">
+              <strong>Hub URL:</strong> <span id="dev-hub-url">—</span> &nbsp;•&nbsp; <strong>Hub Key:</strong> <code id="dev-hub-key">—</code>
+            </div>
+          </section>
+
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Registered Devices</h2>
+              <span class="count-pill" id="dev-count">0</span>
+            </div>
+            <div id="dev-list" class="rdp-profile-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ============ RDP MANAGER ============ -->
+      <section id="rdp-view" class="page-view hidden">
+        <div class="rdp-head">
+          <div>
+            <h2>RDP Manager</h2>
+            <p class="muted">Launch and manage Remote Desktop (RDP) connections from this host — sessions open on the host's virtual display.</p>
+          </div>
+          <div class="rdp-head-actions">
+            <span id="rdp-freerdp-status" class="chip">FreeRDP: checking…</span>
+            <button id="rdp-refresh" class="btn-secondary btn-sm-pad" type="button">Refresh</button>
+            <button id="rdp-new" class="btn-primary btn-sm-pad" type="button">+ New Connection</button>
+          </div>
+        </div>
+
+        <!-- Unlock panel -->
+        <section id="rdp-lock" class="tv-card rdp-lock">
+          <div class="lock-icon">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </div>
+          <h3>Unlock RDP Manager</h3>
+          <p class="muted">Enter the host access password to manage RDP connections.</p>
+          <form id="rdp-unlock-form" class="rdp-unlock-form">
+            <div class="input-wrap">
+              <input id="rdp-pw" type="password" placeholder="Host access password" required />
+            </div>
+            <button type="submit" class="btn-primary">Unlock</button>
+          </form>
+          <div id="rdp-lock-err" class="form-error"></div>
+        </section>
+
+        <div id="rdp-content" class="hidden">
+          <!-- Active sessions -->
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Active RDP Sessions</h2>
+              <span class="count-pill" id="rdp-active-count">0</span>
+            </div>
+            <div id="rdp-active-list" class="rdp-active-list"></div>
+          </section>
+
+          <!-- Profiles -->
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Saved RDP Connections</h2>
+              <span class="count-pill" id="rdp-profile-count">0</span>
+            </div>
+            <div id="rdp-profiles" class="rdp-profile-list"></div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <!-- ============ REMOTE SESSION WORKSPACE ============ -->
+    <main id="session-view" class="session-view hidden">
+      <!-- TeamViewer / VNC-style connection header -->
+      <div id="conn-status-bar" class="conn-status-bar">
+        <div class="cs-left">
+          <span class="cs-live-dot"></span>
+          <span class="cs-label">CONNECTED</span>
+          <span class="cs-host" id="cs-host">—</span>
+        </div>
+        <div class="cs-center">
+          <span class="cs-stat"><span class="cs-k">Duration</span><span class="cs-v" id="cs-duration">00:00</span></span>
+          <span class="cs-stat"><span class="cs-k">RTT</span><span class="cs-v" id="cs-rtt">0 ms</span></span>
+          <span class="cs-stat"><span class="cs-k">FPS</span><span class="cs-v" id="cs-fps">0</span></span>
+          <span class="cs-stat"><span class="cs-k">Quality</span><span class="cs-v" id="cs-quality"><span class="q-dot good"></span> —</span></span>
+          <span class="cs-stat"><span class="cs-k">Mode</span><span class="cs-v" id="cs-mode">Full</span></span>
+        </div>
+        <div class="cs-right">
+          <button id="btn-disconnect-bar" class="btn-disconnect">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18.36 6.64A9 9 0 0 1 22 13"/><path d="M2 13a9 9 0 0 1 3.64-6.36"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+            <span>Disconnect</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Stage + overlays -->
+      <div id="stage-wrap" class="stage-wrap">
+        <div id="canvas-container" class="canvas-container" tabindex="0">
+          <canvas id="screen-canvas"></canvas>
+          <canvas id="cursor-canvas"></canvas>
+        </div>
+
+        <!-- Telemetry HUD -->
+        <aside id="telemetry-hud" class="hud">
+          <div class="hud-chip"><span>FPS</span><strong id="hud-fps">0</strong></div>
+          <div class="hud-chip"><span>RTT</span><strong id="hud-rtt">0 ms</strong></div>
+          <div class="hud-chip"><span>BW</span><strong id="hud-bw">0 KB/s</strong></div>
+          <div class="hud-chip"><span>CPU</span><strong id="hud-cpu">0%</strong></div>
+          <div class="hud-chip"><span>RAM</span><strong id="hud-ram">0 / 0 MB</strong></div>
+          <div class="hud-chip"><span>NET</span><strong id="hud-net">0 / 0 KB/s</strong></div>
+        </aside>
+
+        <!-- VNC-style bottom toolbar -->
+        <div class="floating-toolbar-wrap" id="toolbar-wrap">
+          <div class="floating-toolbar">
+            <div class="tb-section">
+              <select id="sel-monitor" class="pill-select" title="Switch Monitor"></select>
+              <select id="sel-codec" class="pill-select" title="Stream Codec">
+                <option value="auto" selected>Auto</option>
+                <option value="lossless">Lossless</option>
+                <option value="jpeg">JPEG</option>
+              </select>
+              <select id="sel-fps" class="pill-select" title="Target FPS">
+                <option value="15">15 FPS</option>
+                <option value="30" selected>30 FPS</option>
+                <option value="60">60 FPS</option>
+              </select>
+              <label class="q-pill" title="JPEG Quality">
+                <span>Q</span>
+                <input id="range-quality" type="range" min="20" max="95" value="75" />
+              </label>
+              <select id="sel-scale" class="pill-select" title="Display Scaling">
+                <option value="fit" selected>Fit</option>
+                <option value="1:1">1:1</option>
+              </select>
+            </div>
+
+            <div class="tb-divider"></div>
+
+            <div class="tb-section">
+              <button id="btn-viewonly" class="tb-icon-btn" title="View Only">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+              <button id="btn-cad" class="tb-icon-btn" title="Send Ctrl+Alt+Del">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 15h8"/></svg>
+              </button>
+              <button id="btn-clipboard" class="tb-icon-btn" title="Clipboard">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+              </button>
+              <button id="btn-files" class="tb-icon-btn" title="File Transfer">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              </button>
+              <button id="btn-terminal" class="tb-icon-btn" title="Terminal">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </button>
+              <button id="btn-audio" class="tb-icon-btn" title="Remote Audio">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+              </button>
+              <button id="btn-screenshot" class="tb-icon-btn" title="Screenshot">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              </button>
+              <button id="btn-record" class="tb-icon-btn" title="Record Video">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+              </button>
+              <button id="btn-hud" class="tb-icon-btn active" title="Statistics">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+              </button>
+              <button id="btn-fullscreen" class="tb-icon-btn" title="Fullscreen">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </button>
+            </div>
+
+            <div class="tb-divider"></div>
+
+            <div class="tb-section">
+              <button id="btn-disconnect" class="tb-icon-btn danger" title="End Session">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.36 6.64A9 9 0 0 1 22 13"/><path d="M2 13a9 9 0 0 1 3.64-6.36"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- File Manager Drawer -->
+        <aside id="drawer-files" class="drawer hidden">
+          <div class="drawer-head">
+            <h3>File Transfer</h3>
+            <div class="drawer-actions">
+              <button id="btn-file-up" class="btn-sm">Up</button>
+              <button id="btn-file-mkdir" class="btn-sm">+ Folder</button>
+              <label class="btn-sm upload-lbl">
+                Upload
+                <input id="file-upload-input" type="file" multiple hidden />
+              </label>
+              <button class="btn-sm close-drawer" data-close="drawer-files">✕</button>
+            </div>
+          </div>
+          <div id="file-path-bar" class="path-bar">/</div>
+          <div id="file-list" class="file-list"></div>
+          <div id="file-status" class="drawer-foot">Drag &amp; drop files here to upload</div>
+        </aside>
+
+        <!-- PTY Terminal Drawer -->
+        <aside id="drawer-terminal" class="drawer drawer-wide hidden">
+          <div class="drawer-head">
+            <h3>Remote Terminal</h3>
+            <div class="drawer-actions">
+              <button id="btn-pty-reconnect" class="btn-sm">New Shell</button>
+              <button class="btn-sm close-drawer" data-close="drawer-terminal">✕</button>
+            </div>
+          </div>
+          <div id="terminal-output" class="term-screen" tabindex="0"></div>
+          <div class="term-input-row">
+            <input id="term-cmd-input" type="text" placeholder="Type command & press Enter..." />
+            <button id="btn-term-ctrlc" class="btn-sm">Ctrl+C</button>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- Clipboard Modal -->
+    <div id="clipboard-modal" class="modal hidden">
+      <div class="modal-box">
+        <div class="drawer-head">
+          <h3>Clipboard</h3>
+          <button id="btn-close-clip" class="btn-sm">✕</button>
+        </div>
+        <textarea id="clip-textarea" rows="6" placeholder="Clipboard text..."></textarea>
+        <div class="btn-row">
+          <button id="btn-clip-pull" class="btn-secondary">Pull from Remote</button>
+          <button id="btn-clip-push" class="btn-primary">Push to Remote</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- RDP Profile Modal -->
+    <div id="rdp-modal" class="modal hidden">
+      <div class="modal-box modal-wide">
+        <div class="drawer-head">
+          <h3 id="rdp-modal-title">New RDP Connection</h3>
+          <button id="rdp-cancel" class="btn-sm" type="button">✕</button>
+        </div>
+        <form id="rdp-form" class="rdp-form">
+          <input type="hidden" id="rdp-id" />
+          <div class="form-two">
+            <label class="field-block">
+              <span class="field-label">Connection Name</span>
+              <div class="input-wrap"><input id="rdp-name" type="text" placeholder="Windows Server" /></div>
+            </label>
+            <label class="field-block">
+              <span class="field-label">Host / IP *</span>
+              <div class="input-wrap"><input id="rdp-host" type="text" placeholder="192.168.1.50" required /></div>
+            </label>
+          </div>
+          <div class="form-two">
+            <label class="field-block">
+              <span class="field-label">Port</span>
+              <div class="input-wrap"><input id="rdp-port" type="number" value="3389" min="1" max="65535" /></div>
+            </label>
+            <label class="field-block">
+              <span class="field-label">Resolution</span>
+              <div class="input-wrap">
+                <select id="rdp-resolution">
+                  <option value="full" selected>Fullscreen</option>
+                  <option value="smart">Smart Sizing</option>
+                  <option value="1366x768">1366 × 768</option>
+                  <option value="1600x900">1600 × 900</option>
+                  <option value="1920x1080">1920 × 1080</option>
+                  <option value="1024x768">1024 × 768</option>
+                </select>
+              </div>
+            </label>
+          </div>
+          <div class="form-two">
+            <label class="field-block">
+              <span class="field-label">Username</span>
+              <div class="input-wrap"><input id="rdp-username" type="text" placeholder="Administrator" autocomplete="off" /></div>
+            </label>
+            <label class="field-block">
+              <span class="field-label">Password</span>
+              <div class="input-wrap"><input id="rdp-password" type="password" placeholder="Leave blank to keep saved password" autocomplete="new-password" /></div>
+            </label>
+          </div>
+          <div class="form-two">
+            <label class="field-block">
+              <span class="field-label">Domain (optional)</span>
+              <div class="input-wrap"><input id="rdp-domain" type="text" placeholder="CORP" /></div>
+            </label>
+            <label class="field-block">
+              <span class="field-label">Extra FreeRDP Args (optional)</span>
+              <div class="input-wrap"><input id="rdp-extra" type="text" placeholder="/sound /dynamic-resolution" /></div>
+            </label>
+          </div>
+          <div class="btn-row end">
+            <button type="button" id="rdp-cancel-btn" class="btn-secondary">Cancel</button>
+            <button type="submit" class="btn-primary">Save Connection</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast-container" class="toasts"></div>
+  </div>
+
+  <script src="/app.js?v=9"></script>
+</body>
+</html>
