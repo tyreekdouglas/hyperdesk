@@ -43,6 +43,8 @@ pub struct HostConfig {
     pub alias: Arc<std::sync::RwLock<String>>,
     /// True when this process runs the hub/relay itself (started without --relay).
     pub is_hub: bool,
+    /// AnyDesk-style mode: accept connections by Device ID without a password.
+    pub allow_anonymous: Arc<std::sync::RwLock<bool>>,
 }
 
 impl HostConfig {
@@ -91,6 +93,20 @@ impl HostConfig {
         } else {
             let _ = std::fs::write(dir.join("alias"), &a);
         }
+    }
+
+    pub fn allow_anon(&self) -> bool {
+        self.allow_anonymous.read().map(|g| *g).unwrap_or(false)
+    }
+
+    /// Toggle password-less connections and persist the choice.
+    pub fn set_allow_anonymous(&self, enabled: bool) {
+        if let Ok(mut w) = self.allow_anonymous.write() {
+            *w = enabled;
+        }
+        let dir = config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("allow_anonymous"), if enabled { "1" } else { "0" });
     }
 
     /// Current Device ID (may change at runtime when the hub detects an ID collision).
@@ -336,6 +352,16 @@ async fn handle_connection(
                             json!({"ok": true, "message": "Password updated"})
                         }
                     }
+                    "anonymous" => {
+                        let enabled = req.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        cfg.set_allow_anonymous(enabled);
+                        println!(
+                            "[HyperDesk] Password-less connections {} for {}",
+                            if enabled { "ENABLED" } else { "disabled" },
+                            cfg.id()
+                        );
+                        json!({"ok": true, "allow_anonymous": enabled})
+                    }
                     "alias" => {
                         let alias = req.get("alias").and_then(|v| v.as_str()).unwrap_or("");
                         if alias.trim().len() > 64 {
@@ -443,6 +469,7 @@ async fn handle_connection(
                 "x11_loaded": x11_ok,
                 "rdp_client": rdp::find_freerdp(),
                 "is_hub": cfg.is_hub,
+                "allow_anonymous": cfg.allow_anon(),
             })
             .to_string();
             write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
@@ -461,6 +488,7 @@ async fn handle_connection(
                 "is_hub": cfg.is_hub,
                 "password_is_pin": cfg.secret().len() == 6 && cfg.secret().chars().all(|c| c.is_ascii_digit()),
                 "min_password_len": 6,
+                "allow_anonymous": cfg.allow_anon(),
             })
             .to_string();
             write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
@@ -742,12 +770,14 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         match msg {
             WsMessage::Text(txt) => {
                 if let Ok(ClientMsg::Auth { response, client_name }) = serde_json::from_str(&txt) {
-                    if auth::verify_hmac_response(&cfg.secret(), &nonce, &response) {
+                    let anon_ok = cfg.allow_anon() && response.trim().is_empty();
+                    if anon_ok || auth::verify_hmac_response(&cfg.secret(), &nonce, &response) {
                         cfg.rate_limiter.record_success(peer_ip);
                         println!(
-                            "[HyperDesk] Authenticated viewer {} ({})",
+                            "[HyperDesk] Authenticated viewer {} ({}){}",
                             peer_ip,
-                            client_name.unwrap_or_else(|| "WebClient".to_string())
+                            client_name.unwrap_or_else(|| "WebClient".to_string()),
+                            if anon_ok { " — password-less mode" } else { "" }
                         );
                         authed = true;
                         break;

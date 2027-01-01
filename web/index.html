@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=11" />
+  <link rel="stylesheet" href="/style.css?v=12" />
 </head>
 <body>
   <div id="app">
@@ -116,7 +116,7 @@
                 </button>
               </div>
               <div class="desk-hostname" id="viewer-device-id" style="margin-top:4px; color:#0e8ee9;"></div>
-              <div class="desk-hostname" id="local-id-note" style="margin-top:4px;">Unique per browser/device. This HP and your laptop each get a different ID.</div>
+              <div class="desk-hostname" id="local-id-note" style="margin-top:4px;">Viewer label only — it identifies this browser, not a connect target. To make this device remote-able, run HyperDesk Host on it; its ID then appears below.</div>
             </div>
 
             <div class="field-block id-block" style="margin-top:-6px;">
@@ -176,7 +176,7 @@
                   <span class="field-label">Password / PIN</span>
                   <div class="input-wrap">
                     <svg class="input-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                    <input id="conn-pass" type="password" placeholder="Password / PIN" required />
+                    <input id="conn-pass" type="password" placeholder="Password / PIN (blank if the host allows ID-only)" />
                   </div>
                 </label>
                 <label class="field-block">
@@ -319,6 +319,19 @@
                 <button type="submit" class="btn-primary">Save name</button>
               </div>
             </form>
+          </section>
+
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Connection Mode</h2>
+              <span class="chip" id="set-anon-chip">PASSWORD</span>
+            </div>
+            <p class="card-sub">AnyDesk-style mode: when enabled, anyone who knows this device's ID can connect without a password. Keep it off unless you trust the network.</p>
+            <label class="save-chip" style="display:inline-flex; align-items:center; gap:8px;">
+              <input id="set-anon-toggle" type="checkbox" />
+              <span>Allow connect by ID without password</span>
+            </label>
+            <div id="set-anon-msg" class="form-error"></div>
           </section>
 
           <section class="tv-card">
@@ -634,6 +647,6 @@
     <div id="toast-container" class="toasts"></div>
   </div>
 
-  <script src="/app.js?v=11"></script>
+  <script src="/app.js?v=12"></script>
 </body>
 </html>

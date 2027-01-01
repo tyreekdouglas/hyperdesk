@@ -137,6 +137,12 @@ fn load_host_password() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn load_allow_anonymous() -> bool {
+    fs::read_to_string(config_dir().join("allow_anonymous"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
 fn load_alias() -> Option<String> {
     fs::read_to_string(config_dir().join("alias"))
         .ok()
@@ -301,6 +307,7 @@ async fn main() {
                         .unwrap_or_default(),
                 )),
                 is_hub: relay_url.is_none(),
+                allow_anonymous: Arc::new(std::sync::RwLock::new(load_allow_anonymous())),
             };
 
             if let Some(r_url) = relay_url {
@@ -334,6 +341,7 @@ async fn main() {
                 hub_key: None,
                 alias: Arc::new(std::sync::RwLock::new(String::new())),
                 is_hub: true,
+                allow_anonymous: Arc::new(std::sync::RwLock::new(false)),
             };
             if let Err(e) = server::run_server(&bind, cfg).await {
                 eprintln!("[HyperDesk Relay] Fatal error: {}", e);

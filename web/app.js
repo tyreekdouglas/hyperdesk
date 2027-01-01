@@ -153,7 +153,7 @@
       vidEl.textContent = viewerId.replace(/-/g, " ");
       vidEl.dataset.raw = viewerId;
     }
-    $("viewer-device-id").textContent = `Saved in this browser — copy it to connect to this device.`;
+    $("viewer-device-id").textContent = `Browser label (not a connect target). Host machine ID is below.`;
     $("viewer-device-id").dataset.raw = viewerId;
     try {
       const res = await fetch("/api/info");
@@ -468,6 +468,10 @@
       $("set-hostname").textContent = `Host: ${data.hostname} (${location.host})`;
       $("set-role-chip").textContent = data.is_hub ? "HUB HOST" : "DEVICE";
       if (!$("set-alias").value) $("set-alias").value = data.alias || "";
+      const anon = $("set-anon-toggle");
+      if (anon) anon.checked = data.allow_anonymous === true;
+      const anonChip = $("set-anon-chip");
+      if (anonChip) anonChip.textContent = data.allow_anonymous ? "ANY ID" : "PASSWORD";
       showSetContent();
     } catch {
       showSetLock("");
@@ -876,7 +880,7 @@
     switch (msg.type) {
       case "auth_challenge": {
         const viewerId = getOrCreateViewerId();
-        const response = hmacSha256Hex(sess.password, msg.nonce);
+        const response = sess.password && sess.password.trim() ? hmacSha256Hex(sess.password, msg.nonce) : "";
         sess.ws.send(JSON.stringify({ type: "auth", response, client_name: `Web-${viewerId}` }));
         break;
       }
@@ -1292,6 +1296,21 @@
       }
     };
 
+    $("set-anon-toggle").onchange = async () => {
+      const enabled = $("set-anon-toggle").checked;
+      $("set-anon-msg").textContent = "";
+      try {
+        const data = await settingsApi("anonymous", { enabled });
+        if (!data.ok) throw new Error(data.error || "Save failed");
+        const chip = $("set-anon-chip");
+        if (chip) chip.textContent = data.allow_anonymous ? "ANY ID" : "PASSWORD";
+        toast(data.allow_anonymous ? "Password-less connections enabled" : "Password required again");
+      } catch (err) {
+        $("set-anon-toggle").checked = !enabled;
+        $("set-anon-msg").textContent = err.message;
+      }
+    };
+
     $("set-pw-form").onsubmit = async (e) => {
       e.preventDefault();
       const msg = $("set-pw-msg");
@@ -1436,6 +1455,9 @@
       const host = $("conn-host").value.trim();
       const pass = $("conn-pass").value;
       const label = $("conn-label").value.trim() || host;
+      if (!pass.trim()) {
+        // Try password-less connect; if the host requires a password we surface the error.
+      }
       if ($("conn-save").checked) {
         const exists = state.addressBook.some((x) => x.host === host);
         if (!exists) {
