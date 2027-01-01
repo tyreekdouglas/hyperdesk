@@ -376,7 +376,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> String {
     let raw: Vec<u8> = (0..bytes).map(|_| rand::thread_rng().gen()).collect();
     raw.iter().map(|b| format!("{:02x}", b)).collect()
 }

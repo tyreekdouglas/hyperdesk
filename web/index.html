@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=13" />
+  <link rel="stylesheet" href="/style.css?v=14" />
 </head>
 <body>
   <div id="app">
@@ -331,6 +331,35 @@
                 <button type="submit" class="btn-primary">Save name</button>
               </div>
             </form>
+          </section>
+
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Connection Approval</h2>
+              <span class="chip" id="acc-approval-chip">OFF</span>
+            </div>
+            <p class="card-sub">AnyDesk-style prompt: when on, a viewer who is not on the allowlist must be approved here before the session starts.</p>
+            <label class="save-chip" style="display:inline-flex; align-items:center; gap:8px;">
+              <input id="acc-approval-toggle" type="checkbox" />
+              <span>Require approval for new viewers</span>
+            </label>
+
+            <div class="card-head" style="margin-top:16px;">
+              <h3 style="font-size:14px; margin:0;">Waiting for approval</h3>
+              <span class="count-pill" id="acc-pending-count">0</span>
+            </div>
+            <div id="acc-pending-list" class="rdp-profile-list"></div>
+
+            <div class="card-head" style="margin-top:16px;">
+              <h3 style="font-size:14px; margin:0;">Trusted viewer IDs (allowlist)</h3>
+            </div>
+            <div id="acc-allow-list" class="rdp-profile-list"></div>
+            <div class="form-foot" style="margin-top:8px;">
+              <div class="input-wrap" style="flex:1;">
+                <input id="acc-allow-input" type="text" placeholder="Web-123-456-789 or a viewer name" />
+              </div>
+              <button id="acc-allow-add" class="btn-secondary btn-sm" type="button">Add</button>
+            </div>
           </section>
 
           <section class="tv-card">
@@ -659,6 +688,6 @@
     <div id="toast-container" class="toasts"></div>
   </div>
 
-  <script src="/app.js?v=13"></script>
+  <script src="/app.js?v=14"></script>
 </body>
 </html>

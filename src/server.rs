@@ -45,6 +45,8 @@ pub struct HostConfig {
     pub is_hub: bool,
     /// AnyDesk-style mode: accept connections by Device ID without a password.
     pub allow_anonymous: Arc<std::sync::RwLock<bool>>,
+    /// Per-connection approval + ID allowlist.
+    pub access: Arc<crate::access::AccessState>,
 }
 
 impl HostConfig {
@@ -381,6 +383,64 @@ async fn handle_connection(
                 write_http(&mut stream, status, "application/json", resp.to_string().as_bytes()).await?;
                 return Ok(());
             }
+            "/api/access" => {
+                if !cfg.api_tokens.valid(&bearer) {
+                    write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                    return Ok(());
+                }
+                let req: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let resp = json!({"ok": false, "error": format!("Invalid JSON: {}", e)}).to_string();
+                        write_http(&mut stream, "400 Bad Request", "application/json", resp.as_bytes()).await?;
+                        return Ok(());
+                    }
+                };
+                let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = match action {
+                    "approval" => {
+                        let on = req.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        cfg.access.set_require_approval(on);
+                        json!({"ok": true, "require_approval": on})
+                    }
+                    "decide" => {
+                        let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let approve = req.get("approve").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let remember = req.get("remember").and_then(|v| v.as_bool()).unwrap_or(false);
+                        match cfg.access.decide(id, approve, remember) {
+                            Some(p) => json!({
+                                "ok": true,
+                                "id": p.id,
+                                "viewer": p.viewer,
+                                "approved": approve,
+                                "remembered": approve && remember,
+                            }),
+                            None => json!({"ok": false, "error": "Request not found or already handled"}),
+                        }
+                    }
+                    "allow" => {
+                        let viewer = req.get("viewer").and_then(|v| v.as_str()).unwrap_or("");
+                        if cfg.access.add_allowed(viewer) {
+                            json!({"ok": true, "allowed_ids": cfg.access.policy().allowed_ids})
+                        } else {
+                            json!({"ok": false, "error": "Viewer ID is empty"})
+                        }
+                    }
+                    "remove" => {
+                        let viewer = req.get("viewer").and_then(|v| v.as_str()).unwrap_or("");
+                        let removed = cfg.access.remove_allowed(viewer);
+                        json!({"ok": removed, "allowed_ids": cfg.access.policy().allowed_ids, "error": if removed { Value::Null } else { json!("Viewer not on the allowlist") }})
+                    }
+                    _ => json!({"ok": false, "error": format!("Unknown action: {}", action)}),
+                };
+                let status = if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
+                write_http(&mut stream, status, "application/json", resp.to_string().as_bytes()).await?;
+                return Ok(());
+            }
             "/api/rdp" => {
                 if !cfg.api_tokens.valid(&bearer) {
                     write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
@@ -553,6 +613,22 @@ async fn handle_connection(
                     write_http(&mut stream, "500 Internal Server Error", "application/json", br#"{"ok":false,"error":"Cannot read agent binary"}"#).await?;
                 }
             }
+        }
+        "/api/access" => {
+            if !cfg.api_tokens.valid(&bearer) {
+                write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                return Ok(());
+            }
+            let policy = cfg.access.policy();
+            let body = json!({
+                "ok": true,
+                "require_approval": policy.require_approval,
+                "allowed_ids": policy.allowed_ids,
+                "pending": cfg.access.list_pending(),
+                "timeout_secs": crate::access::APPROVAL_TIMEOUT.as_secs(),
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
         }
         "/api/rdp" => {
             if !cfg.api_tokens.valid(&bearer) {
@@ -767,18 +843,20 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     // Wait for Auth message
     let mut authed = false;
     let mut requested_access: Option<String> = None;
+    let mut client_name: Option<String> = None;
     while let Ok(Some(msg)) = ws::read_frame(&mut stream).await {
         match msg {
             WsMessage::Text(txt) => {
-                if let Ok(ClientMsg::Auth { response, client_name, access }) = serde_json::from_str(&txt) {
+                if let Ok(ClientMsg::Auth { response, client_name: cname, access }) = serde_json::from_str(&txt) {
                     let anon_ok = cfg.allow_anon() && response.trim().is_empty();
                     if anon_ok || auth::verify_hmac_response(&cfg.secret(), &nonce, &response) {
                         cfg.rate_limiter.record_success(peer_ip);
                         requested_access = access;
+                        client_name = cname;
                         println!(
                             "[HyperDesk] Authenticated viewer {} ({}){}",
                             peer_ip,
-                            client_name.unwrap_or_else(|| "WebClient".to_string()),
+                            client_name.clone().unwrap_or_else(|| "WebClient".to_string()),
                             if anon_ok { " — password-less mode" } else { "" }
                         );
                         authed = true;
@@ -800,6 +878,86 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
 
     if !authed {
         return;
+    }
+
+    // AnyDesk-style gate: an unknown viewer must be approved at the host unless it
+    // is on the allowlist or approval is switched off.
+    let viewer_id = client_name
+        .clone()
+        .unwrap_or_else(|| format!("Anon-{}", peer_ip));
+    let policy = cfg.access.policy();
+    if policy.require_approval && !cfg.access.is_allowed(&viewer_id) {
+        let access_label = requested_access.clone().unwrap_or_else(|| "full".to_string());
+        let pending = cfg.access.create_pending(&viewer_id, &access_label, &peer_ip.to_string());
+        let req = ServerMsg::AccessPending {
+            id: pending.id.clone(),
+            viewer: viewer_id.clone(),
+            access: access_label.clone(),
+            hostname: cfg.hostname.clone(),
+        };
+        if ws::write_text(&mut stream, &serde_json::to_string(&req).unwrap())
+            .await
+            .is_err()
+        {
+            cfg.access.forget(&pending.id);
+            return;
+        }
+        println!(
+            "[HyperDesk] Viewer {} from {} requests '{}' access — waiting for approval",
+            viewer_id, peer_ip, access_label
+        );
+        // Wait for the decision, polling every 250 ms for up to APPROVAL_TIMEOUT.
+        let mut decision: Option<bool> = None;
+        let mut viewer_gone = false;
+        for _ in 0..240u32 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(d) = cfg.access.poll_decision(&pending.id) {
+                decision = d;
+                break;
+            }
+            // A closed socket means the viewer gave up. Use a short read timeout so
+            // a silent viewer never blocks the poll loop.
+            match tokio::time::timeout(
+                Duration::from_millis(20),
+                ws::read_frame(&mut stream),
+            )
+            .await
+            {
+                Ok(Ok(Some(WsMessage::Close))) | Ok(Ok(None)) | Ok(Err(_)) => {
+                    viewer_gone = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if viewer_gone && decision.is_none() {
+            cfg.access.forget(&pending.id);
+            return;
+        }
+        cfg.access.forget(&pending.id);
+        let (approved, message) = match decision {
+            Some(true) => (true, "Connection approved".to_string()),
+            Some(false) => (false, "Connection denied by the host".to_string()),
+            None => (false, "Approval timed out".to_string()),
+        };
+        let res = ServerMsg::AccessResult {
+            approved,
+            message: message.clone(),
+        };
+        if ws::write_text(&mut stream, &serde_json::to_string(&res).unwrap())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if !approved {
+            let _ = ws::write_frame(&mut stream, 0x8, &[], false).await;
+            return;
+        }
+        println!(
+            "[HyperDesk] Viewer {} approved by the host",
+            viewer_id
+        );
     }
 
     // Access mode requested by the viewer, clamped by the host's own permissions.

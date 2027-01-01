@@ -19,6 +19,8 @@
     hubInfo: null,
     settings: null,
     setToken: "",
+    access: null,
+    accessTimer: null,
   };
 
   // --- Theme (bright / dark) ---
@@ -241,7 +243,13 @@
     $("settings-view").classList.toggle("hidden", view !== "settings");
     if (view === "rdp") loadRdp();
     if (view === "devices") loadDevices();
-    if (view === "settings") loadSettings();
+    if (view === "settings") {
+      loadSettings();
+      loadAccess();
+      if (!state.accessTimer) state.accessTimer = setInterval(() => {
+        if (state.currentView === "settings") loadAccess();
+      }, 3000);
+    }
   }
 
   // --- Multi-Device Hub / Devices Directory ---
@@ -476,6 +484,117 @@
     } catch {
       showSetLock("");
     }
+  }
+
+  // --- Host access approval + allowlist ---
+  async function loadAccess() {
+    const token = state.setToken || state.rdpToken;
+    if (!token) return;
+    try {
+      const res = await fetch("/api/access", { headers: { "Authorization": `Bearer ${token}` } });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.ok) return;
+      state.access = data;
+      const toggle = $("acc-approval-toggle");
+      if (toggle) toggle.checked = data.require_approval === true;
+      const chip = $("acc-approval-chip");
+      if (chip) chip.textContent = data.require_approval ? "ON" : "OFF";
+      renderPending(data.pending || []);
+      renderAllowlist(data.allowed_ids || []);
+    } catch { /* ignore */ }
+  }
+
+  function renderPending(list) {
+    const box = $("acc-pending-list");
+    if (!box) return;
+    const badge = $("acc-pending-count");
+    if (badge) badge.textContent = String(list.length);
+    if (list.length === 0) {
+      box.innerHTML = `<div class="muted">No one is waiting for approval.</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    list.forEach((p) => {
+      const card = document.createElement("div");
+      card.className = "desk-card";
+      card.innerHTML = `
+        <div class="desk-card-body">
+          <div>
+            <div class="desk-card-title">${escapeHtml(p.viewer)}</div>
+            <div class="desk-card-sub">${escapeHtml(p.access)} access • ${escapeHtml(p.ip || "unknown ip")} • ${p.age_secs}s</div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn-primary btn-sm" data-act="approve">Approve</button>
+          <button class="btn-secondary btn-sm" data-act="remember">Approve &amp; remember</button>
+          <button class="btn-secondary btn-sm" data-act="deny">Deny</button>
+        </div>
+      `;
+      card.querySelectorAll("button[data-act]").forEach((b) => {
+        b.onclick = async (ev) => {
+          ev.stopPropagation();
+          const act = b.dataset.act;
+          const approve = act !== "deny";
+          try {
+            const data = await accessApi("decide", { id: p.id, approve, remember: act === "remember" });
+            if (!data.ok) throw new Error(data.error || "Decision failed");
+            toast(approve ? "Connection approved" : "Connection denied");
+            loadAccess();
+          } catch (err) {
+            toast(err.message);
+          }
+        };
+      });
+      box.appendChild(card);
+    });
+  }
+
+  function renderAllowlist(list) {
+    const box = $("acc-allow-list");
+    if (!box) return;
+    if (list.length === 0) {
+      box.innerHTML = `<div class="muted">No trusted viewer IDs yet. Approve with "remember" or add one below.</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    list.forEach((id) => {
+      const row = document.createElement("div");
+      row.className = "desk-card";
+      row.innerHTML = `
+        <div class="desk-card-body">
+          <div class="desk-card-title">${escapeHtml(id)}</div>
+        </div>
+        <button class="btn-sm" data-act="remove">✕</button>
+      `;
+      row.querySelector("button").onclick = async () => {
+        try {
+          const data = await accessApi("remove", { viewer: id });
+          if (!data.ok) throw new Error(data.error || "Remove failed");
+          toast("Removed from allowlist");
+          loadAccess();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+      box.appendChild(row);
+    });
+  }
+
+  async function accessApi(action, payload) {
+    const res = await fetch("/api/access", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${state.setToken || state.rdpToken}`,
+      },
+      body: JSON.stringify({ action, ...(payload || {}) }),
+    });
+    if (res.status === 401) {
+      showSetLock("Session expired. Unlock again.");
+      throw new Error("Unauthorized");
+    }
+    return res.json().catch(() => ({ ok: false, error: "Invalid server response" }));
   }
 
   // --- RDP Manager ---
@@ -907,6 +1026,21 @@
         sess.ws.send(JSON.stringify({ type: "key_frame" }));
         break;
       }
+      case "access_pending": {
+        sess.pendingId = msg.id;
+        toast(`Waiting for approval on ${msg.hostname || "host"} — accept it on the host device.`);
+        $("cs-host").textContent = `${sess.label || sess.host} — waiting for approval`;
+        break;
+      }
+      case "access_result": {
+        if (msg.approved) {
+          toast("Connection approved — starting session");
+        } else {
+          toast(`Access denied: ${msg.message}`);
+          closeSession(sess.id);
+        }
+        break;
+      }
       case "auth_error": {
         toast(`Auth failed: ${msg.message}`);
         closeSession(sess.id);
@@ -1314,6 +1448,7 @@
         await setLogin(pw);
         $("set-pw").value = "";
         await loadSettings();
+        await loadAccess();
       } catch (err) {
         $("set-lock-err").textContent = err.message;
       }
@@ -1329,6 +1464,33 @@
         loadLocalInfo();
       } catch (err) {
         toast(`Save failed: ${err.message}`);
+      }
+    };
+
+    $("acc-approval-toggle").onchange = async () => {
+      const enabled = $("acc-approval-toggle").checked;
+      try {
+        const data = await accessApi("approval", { enabled });
+        if (!data.ok) throw new Error(data.error || "Save failed");
+        toast(enabled ? "Approval required for new viewers" : "Approval disabled");
+        loadAccess();
+      } catch (err) {
+        $("acc-approval-toggle").checked = !enabled;
+        toast(err.message);
+      }
+    };
+
+    $("acc-allow-add").onclick = async () => {
+      const viewer = $("acc-allow-input").value.trim();
+      if (!viewer) { toast("Enter a viewer ID"); return; }
+      try {
+        const data = await accessApi("allow", { viewer });
+        if (!data.ok) throw new Error(data.error || "Add failed");
+        $("acc-allow-input").value = "";
+        toast("Viewer added to allowlist");
+        loadAccess();
+      } catch (err) {
+        toast(err.message);
       }
     };
 

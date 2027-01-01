@@ -1,5 +1,6 @@
 //! HyperDesk: High-Performance Remote Desktop, PTY Terminal, File Manager & Relay Suite.
 
+mod access;
 mod audio;
 mod auth;
 mod capture;
@@ -308,6 +309,7 @@ async fn main() {
                 )),
                 is_hub: relay_url.is_none(),
                 allow_anonymous: Arc::new(std::sync::RwLock::new(load_allow_anonymous())),
+                access: Arc::new(crate::access::AccessState::new()),
             };
 
             if let Some(r_url) = relay_url {
@@ -342,6 +344,7 @@ async fn main() {
                 alias: Arc::new(std::sync::RwLock::new(String::new())),
                 is_hub: true,
                 allow_anonymous: Arc::new(std::sync::RwLock::new(false)),
+                access: Arc::new(crate::access::AccessState::new()),
             };
             if let Err(e) = server::run_server(&bind, cfg).await {
                 eprintln!("[HyperDesk Relay] Fatal error: {}", e);

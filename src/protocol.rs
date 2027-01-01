@@ -164,6 +164,18 @@ pub enum ServerMsg {
     AuthError {
         message: String,
     },
+    /// The host is waiting for a human decision before letting this viewer in.
+    AccessPending {
+        id: String,
+        viewer: String,
+        access: String,
+        hostname: String,
+    },
+    /// The decision was made (or the request expired).
+    AccessResult {
+        approved: bool,
+        message: String,
+    },
     Pong {
         ts: u64,
     },
