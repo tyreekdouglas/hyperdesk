@@ -29,7 +29,7 @@ const APP_JS: &str = include_str!("../web/app.js");
 
 #[derive(Clone)]
 pub struct HostConfig {
-    pub device_id: String,
+    pub device_id: Arc<std::sync::RwLock<String>>,
     pub hostname: String,
     pub secret: String,
     pub display: Option<String>,
@@ -43,10 +43,38 @@ pub struct HostConfig {
     pub alias: Option<String>,
 }
 
+impl HostConfig {
+    /// Current Device ID (may change at runtime when the hub detects an ID collision).
+    pub fn id(&self) -> String {
+        self.device_id
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| String::new())
+    }
+
+    /// Replace the Device ID at runtime and persist it (plus the machine fingerprint)
+    /// so a collision fix survives a restart.
+    pub fn set_id(&self, new_id: &str) {
+        let id = new_id.trim().to_string();
+        if id.is_empty() {
+            return;
+        }
+        if let Ok(mut w) = self.device_id.write() {
+            *w = id.clone();
+        }
+        let dir = std::env::var("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".config/hyperdesk"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/hyperdesk"));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("device_id"), &id);
+        let _ = std::fs::write(dir.join("device_fp"), crate::auth::machine_fingerprint());
+    }
+}
+
 pub async fn run_server(bind: &str, cfg: HostConfig) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     println!("[HyperDesk] Listening on http://{}", bind);
-    println!("[HyperDesk] Device ID: {}", cfg.device_id);
+    println!("[HyperDesk] Device ID: {}", cfg.id());
 
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -139,9 +167,23 @@ async fn handle_connection(
                 write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"type":"auth_error","message":"Invalid hub key"}"#).await?;
                 return Ok(());
             }
-            if dev_id.is_empty() || dev_id == cfg.device_id {
+            if dev_id.is_empty() {
                 write_http(&mut stream, "400 Bad Request", "application/json", br#"{"type":"auth_error","message":"Invalid device id"}"#).await?;
                 return Ok(());
+            }
+            // An agent must never register under the hub host's own ID.
+            if dev_id == cfg.id() {
+                write_http(&mut stream, "409 Conflict", "application/json", br#"{"type":"auth_error","message":"Device ID collides with the hub host"}"#).await?;
+                return Ok(());
+            }
+            // Two different machines must never share one ID: reject the second one so
+            // its agent generates a fresh ID and reconnects.
+            let fp = crate::devices::parse_query(query).get("fp").cloned().unwrap_or_default();
+            if let Some(existing) = cfg.devices.online_fp(&dev_id) {
+                if !fp.is_empty() && !existing.is_empty() && existing != fp {
+                    write_http(&mut stream, "409 Conflict", "application/json", br#"{"type":"auth_error","message":"Device ID already registered by another machine"}"#).await?;
+                    return Ok(());
+                }
             }
             relay_host_id = Some(dev_id);
         }
@@ -162,13 +204,14 @@ async fn handle_connection(
             let hostname = q.get("hostname").cloned().unwrap_or_default();
             let os = q.get("os").cloned().unwrap_or_default();
             let alias = q.get("alias").cloned().unwrap_or_default();
+            let fp = q.get("fp").cloned().unwrap_or_default();
             let ip = peer.ip().to_string();
             println!(
                 "[Hub] Device registering: {} ({})",
                 dev_id,
                 if alias.is_empty() { &hostname } else { &alias }
             );
-            cfg.devices.mark_online(&dev_id, hostname, os, alias, ip);
+            cfg.devices.mark_online(&dev_id, hostname, os, alias, ip, fp);
             relay::handle_relay_host(stream, dev_id.clone(), cfg.relay_registry).await;
             cfg.devices.mark_offline(&dev_id);
             println!("[Hub] Device disconnected: {}", dev_id);
@@ -289,7 +332,7 @@ async fn handle_connection(
                 .or_else(|| std::env::var("DISPLAY").ok())
                 .unwrap_or_default();
             let body = json!({
-                "device_id": cfg.device_id,
+                "device_id": cfg.id(),
                 "hostname": cfg.hostname,
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
@@ -297,6 +340,7 @@ async fn handle_connection(
                 "display": display,
                 "x11_loaded": x11_ok,
                 "rdp_client": rdp::find_freerdp(),
+                "is_hub": cfg.hub_key.is_some(),
             })
             .to_string();
             write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
@@ -306,7 +350,7 @@ async fn handle_connection(
             let local_alias = cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone());
             let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
             let mut list = cfg.devices.list(Some((
-                cfg.device_id.clone(),
+                cfg.id(),
                 cfg.hostname.clone(),
                 os,
                 local_alias,
@@ -319,7 +363,7 @@ async fn handle_connection(
             let body = json!({
                 "ok": true,
                 "devices": list,
-                "local_id": cfg.device_id,
+                "local_id": cfg.id(),
                 "hub_url": public_base_url(&host_header),
             })
             .to_string();
@@ -340,7 +384,7 @@ async fn handle_connection(
                 "ok": true,
                 "hub_url": base,
                 "hub_key": key,
-                "device_id": cfg.device_id,
+                "device_id": cfg.id(),
                 "alias": cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone()),
                 "register_command": cmd,
             })
@@ -409,7 +453,7 @@ fn handle_device_action(cfg: &HostConfig, action: &str, req: &Value) -> Value {
     let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
     let list_now = |cfg: &HostConfig| -> Vec<crate::devices::PublicDevice> {
         cfg.devices.list(Some((
-            cfg.device_id.clone(),
+            cfg.id(),
             cfg.hostname.clone(),
             os.clone(),
             local_alias.clone(),
@@ -421,7 +465,13 @@ fn handle_device_action(cfg: &HostConfig, action: &str, req: &Value) -> Value {
             let id_opt = req.get("device_id").and_then(|v| v.as_str()).unwrap_or("").trim();
             if !id_opt.is_empty() {
                 let id = id_opt.to_string();
-                cfg.devices.mark_online(&id, String::new(), String::new(), alias.to_string(), String::new());
+                if id == cfg.id() {
+                    return json!({"ok": false, "error": "That ID belongs to the hub host itself"});
+                }
+                if cfg.devices.exists(&id) {
+                    return json!({"ok": false, "error": format!("Device ID {} is already registered", id)});
+                }
+                cfg.devices.mark_online(&id, String::new(), String::new(), alias.to_string(), String::new(), String::new());
                 cfg.devices.mark_offline(&id);
                 return json!({"ok": true, "device": {"device_id": id, "alias": alias}, "devices": list_now(cfg)});
             }
@@ -432,7 +482,7 @@ fn handle_device_action(cfg: &HostConfig, action: &str, req: &Value) -> Value {
         }
         "delete" => {
             let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if id == cfg.device_id {
+            if id == cfg.id() {
                 return json!({"ok": false, "error": "Cannot remove the local hub host"});
             }
             let removed = cfg.devices.delete(id);
@@ -555,7 +605,7 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let nonce = auth::generate_nonce();
     let challenge = ServerMsg::AuthChallenge {
         nonce: nonce.clone(),
-        device_id: cfg.device_id.clone(),
+        device_id: cfg.id(),
         hostname: cfg.hostname.clone(),
         os: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
     };
@@ -610,7 +660,7 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
 
     let active_mon = capturer.active_monitor().clone();
     let auth_ok = ServerMsg::AuthOk {
-        device_id: cfg.device_id.clone(),
+        device_id: cfg.id(),
         hostname: cfg.hostname.clone(),
         monitors: capturer.monitors().to_vec(),
         permissions: cfg.permissions.clone(),

@@ -128,11 +128,16 @@
     setTimeout(() => el.remove(), 3500);
   }
 
+  function randomId() {
+    const r = () => Math.floor(100 + Math.random() * 900);
+    return `${r()}-${r()}-${r()}`;
+  }
+
+  // Per-browser identity: stored per origin so each machine/browser profile keeps its own ID.
   function getOrCreateViewerId() {
     let vid = localStorage.getItem("hyperdesk_viewer_id");
-    if (!vid) {
-      const r = () => Math.floor(100 + Math.random() * 900);
-      vid = `V-${r()}-${r()}`;
+    if (!vid || !/^\d{3}-\d{3}-\d{3}$/.test(vid)) {
+      vid = randomId();
       localStorage.setItem("hyperdesk_viewer_id", vid);
     }
     return vid;
@@ -142,11 +147,20 @@
   async function loadLocalInfo() {
     const viewerId = getOrCreateViewerId();
     $("viewer-device-id").textContent = `This Browser ID: ${viewerId}`;
+    $("viewer-device-id").dataset.raw = viewerId;
     try {
       const res = await fetch("/api/info");
       const info = await res.json();
       $("local-device-id").textContent = info.device_id.replace(/-/g, " ");
       $("local-device-id").dataset.raw = info.device_id;
+      const roleChip = $("local-role-chip");
+      if (roleChip) {
+        const isHubHost = info.is_hub === true;
+        roleChip.textContent = isHubHost ? "HUB HOST" : "HOST";
+        roleChip.title = isHubHost
+          ? "This machine runs the hub/relay. Every other device has its own ID."
+          : "Device ID of this machine (unique per install).";
+      }
       const disp = info.display ? `display ${info.display}` : "no display";
       $("local-hostname").textContent = `Host: ${info.hostname} (${location.host}) • ${info.arch} • ${disp}`;
       $("local-os-chip").textContent = info.os.toUpperCase();
@@ -677,11 +691,15 @@
     if (!state.sessions.has(state.activeTab)) $("conn-status-bar").classList.add("hidden");
   }
 
+  const DEVICE_ID_RE = /^\d{3}-\d{3}-\d{3}$/;
+
   function buildWsUrl(hostInput) {
     const h = hostInput.trim();
     if (h.startsWith("ws://") || h.startsWith("wss://")) return h;
     const proto = location.protocol === "https:" ? "wss://" : "ws://";
     if (h.includes("/")) return `${proto}${h}`;
+    // A bare Device ID connects through this hub's relay viewer endpoint.
+    if (DEVICE_ID_RE.test(h)) return `${proto}${location.host}/relay/view/${encodeURIComponent(h)}`;
     return `${proto}${h}/ws`;
   }
 
@@ -1181,10 +1199,16 @@
       if (!state.rdpToken) { $("dev-pw").focus(); showDevLock("Unlock first to register devices."); return; }
       const alias = prompt("Device name / alias:", "New Device");
       if (alias === null) return;
-      const deviceId = prompt("Device ID (leave blank to auto-generate one):", "");
+      const deviceId = prompt("Device ID (leave blank to auto-generate a unique one):", "");
       if (deviceId === null) return;
+      const typed = deviceId.trim();
+      if (typed) {
+        if (!DEVICE_ID_RE.test(typed)) { toast("Device ID must look like 123-456-789"); return; }
+        const taken = state.devices.some((d) => d.device_id === typed);
+        if (taken) { toast(`ID ${typed} is already used by another device`); return; }
+      }
       try {
-        const data = await devApi("create", { alias, device_id: deviceId.trim() });
+        const data = await devApi("create", { alias, device_id: typed });
         if (!data.ok) throw new Error(data.error || "Register failed");
         state.devices = data.devices || state.devices;
         renderDevices();

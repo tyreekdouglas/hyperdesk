@@ -119,12 +119,23 @@ pub async fn run_relay_client_loop(relay_addr: String, cfg: HostConfig) {
 
     loop {
         match connect_relay(&target, &cfg).await {
-            Ok(stream) => {
+            Ok(RelayConnect::Collision(reason)) => {
+                let old = cfg.id();
+                let fresh = crate::auth::generate_device_id();
+                println!(
+                    "[HyperDesk] Device ID {} rejected by hub ({}); switching to a new ID {}",
+                    old, reason, fresh
+                );
+                cfg.set_id(&fresh);
+                // Reconnect immediately with the new ID.
+                continue;
+            }
+            Ok(RelayConnect::Connected(stream)) => {
                 println!(
                     "[HyperDesk] Connected to Relay {}://{} as ID {}",
                     if target.tls { "wss" } else { "ws" },
                     target.host,
-                    cfg.device_id
+                    cfg.id()
                 );
                 let ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
                 handle_ws_session(stream, ip, cfg.clone()).await;
@@ -210,7 +221,12 @@ fn parse_relay_addr(addr: &str) -> Result<RelayTarget, String> {
     Ok(RelayTarget { tls, host, port })
 }
 
-async fn connect_relay(target: &RelayTarget, cfg: &HostConfig) -> Result<RelayStream, String> {
+enum RelayConnect {
+    Connected(RelayStream),
+    Collision(String),
+}
+
+async fn connect_relay(target: &RelayTarget, cfg: &HostConfig) -> Result<RelayConnect, String> {
     let tcp = TcpStream::connect(format!("{}:{}", target.host, target.port))
         .await
         .map_err(|e| e.to_string())?;
@@ -237,12 +253,14 @@ async fn connect_relay(target: &RelayTarget, cfg: &HostConfig) -> Result<RelaySt
     // Register host with metadata so the hub directory can list this device.
     let alias = cfg.alias.clone().unwrap_or_default();
     let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+    let fp = crate::auth::machine_fingerprint();
     let path = format!(
-        "/relay/host/{}?hostname={}&os={}&alias={}",
-        cfg.device_id,
+        "/relay/host/{}?hostname={}&os={}&alias={}&fp={}",
+        cfg.id(),
         percent_encode(&cfg.hostname),
         percent_encode(&os),
         percent_encode(&alias),
+        percent_encode(&fp),
     );
     let rand_key: [u8; 16] = rand::random();
     let ws_key = B64.encode(rand_key);
@@ -272,7 +290,11 @@ async fn connect_relay(target: &RelayTarget, cfg: &HostConfig) -> Result<RelaySt
     let mut status = String::new();
     reader.read_line(&mut status).await.map_err(|e| e.to_string())?;
     if !status.contains("101") {
-        return Err(format!("relay rejected handshake: {}", status.trim()));
+        let reason = status.trim().to_string();
+        if reason.contains("409") || reason.to_lowercase().contains("conflict") {
+            return Ok(RelayConnect::Collision(reason));
+        }
+        return Err(format!("relay rejected handshake: {}", reason));
     }
     loop {
         let mut h = String::new();
@@ -281,7 +303,7 @@ async fn connect_relay(target: &RelayTarget, cfg: &HostConfig) -> Result<RelaySt
             break;
         }
     }
-    Ok(reader.into_inner())
+    Ok(RelayConnect::Connected(reader.into_inner()))
 }
 
 pub async fn handle_relay_viewer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(

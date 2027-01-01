@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=9" />
+  <link rel="stylesheet" href="/style.css?v=10" />
 </head>
 <body>
   <div id="app">
@@ -104,7 +104,7 @@
             <p class="card-sub">Someone can connect to this computer</p>
 
             <div class="field-block id-block">
-              <div class="field-label"><span class="tv-id-icon">◉</span> Your ID</div>
+              <div class="field-label"><span class="tv-id-icon">◉</span> This Host ID <span class="chip" id="local-role-chip">HOST</span></div>
               <div class="id-row">
                 <span id="local-device-id" class="desk-id-value tv-id">--- --- ---</span>
                 <button id="btn-copy-id" class="icon-btn" title="Copy Host Device ID">
@@ -113,6 +113,7 @@
               </div>
               <div class="desk-hostname" id="local-hostname">Loading host info...</div>
               <div class="desk-hostname" id="viewer-device-id" style="margin-top:4px; color:#0e8ee9;"></div>
+              <div class="desk-hostname" id="local-id-note" style="margin-top:4px;">Each device generates its own ID — open this page from another machine to see that machine's ID.</div>
             </div>
 
             <div class="pw-block">
@@ -188,7 +189,7 @@
             </form>
 
             <div class="tv-note">
-              <strong>Tip:</strong> To control this machine from another device, share the <b>Your ID</b> and password shown on the left.
+              <strong>Tip:</strong> To control this machine from another device, share the <b>This Host ID</b> and password shown on the left. Every other device that registers gets its own unique ID.
             </div>
           </section>
         </div>
@@ -545,6 +546,6 @@
     <div id="toast-container" class="toasts"></div>
   </div>
 
-  <script src="/app.js?v=9"></script>
+  <script src="/app.js?v=10"></script>
 </body>
 </html>

@@ -27,6 +27,49 @@ pub fn generate_device_id() -> String {
     format!("{}-{}-{}", a, b, c)
 }
 
+/// Stable per-machine fingerprint (machine-id + hostname + HOME + first MACs + arch).
+/// Used to detect a copied `device_id` config and force a fresh ID on a different device.
+pub fn machine_fingerprint() -> String {
+    let mut hasher = Sha256::new();
+    let mut add = |tag: &str, val: &str| {
+        hasher.update(tag.as_bytes());
+        hasher.update(b"=");
+        hasher.update(val.trim().as_bytes());
+        hasher.update(b"\n");
+    };
+    let mid = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
+        .unwrap_or_default();
+    add("machine", &mid);
+    if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        add("host", &h);
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        add("home", &h);
+    }
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        let mut macs: Vec<String> = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "lo" {
+                continue;
+            }
+            if let Ok(mac) = std::fs::read_to_string(e.path().join("address")) {
+                let mac = mac.trim().to_string();
+                if !mac.is_empty() && mac != "00:00:00:00:00:00" {
+                    macs.push(mac);
+                }
+            }
+        }
+        macs.sort();
+        for m in macs.iter().take(2) {
+            add("mac", m);
+        }
+    }
+    add("arch", std::env::consts::ARCH);
+    hex_encode(&hasher.finalize())[..16].to_string()
+}
+
 pub fn verify_hmac_response(secret: &str, nonce: &str, client_hex: &str) -> bool {
     let mut hasher = Sha256::new();
     hasher.update(secret.as_bytes());

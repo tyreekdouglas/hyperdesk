@@ -83,20 +83,50 @@ enum Commands {
     },
 }
 
-fn load_or_create_device_id() -> String {
-    let dir = std::env::var("HOME")
+fn config_dir() -> PathBuf {
+    std::env::var("HOME")
         .map(|h| PathBuf::from(h).join(".config/hyperdesk"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/hyperdesk"));
+        .unwrap_or_else(|_| PathBuf::from("/tmp/hyperdesk"))
+}
+
+fn load_or_create_device_id() -> String {
+    let dir = config_dir();
     let file = dir.join("device_id");
-    if let Ok(existing) = fs::read_to_string(&file) {
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    let fp_file = dir.join("device_fp");
+    let fp = auth::machine_fingerprint();
+
+    let existing = fs::read_to_string(&file)
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty());
+    let stored_fp = fs::read_to_string(&fp_file)
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    if let Some(id) = existing {
+        match stored_fp {
+            // Same machine: keep the persisted ID.
+            Some(f) if f == fp => return id,
+            // Legacy install (no fingerprint yet): adopt the ID and bind it to this machine.
+            None => {
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(&fp_file, &fp);
+                return id;
+            }
+            // Copied config from another machine: never share its ID.
+            Some(_) => {
+                eprintln!(
+                    "[HyperDesk] Device ID file belongs to another machine (fingerprint mismatch) — generating a new ID."
+                );
+            }
         }
     }
+
     let id = generate_device_id();
     let _ = fs::create_dir_all(&dir);
     let _ = fs::write(&file, &id);
+    let _ = fs::write(&fp_file, &fp);
     id
 }
 
@@ -118,11 +148,15 @@ fn load_or_create_hub_key() -> String {
 }
 
 fn store_device_id(id: &str) {
-    let dir = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".config/hyperdesk"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/hyperdesk"));
+    let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     let _ = fs::write(dir.join("device_id"), id.trim());
+}
+
+fn store_fingerprint() {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("device_fp"), auth::machine_fingerprint());
 }
 
 fn get_hostname() -> String {
@@ -182,6 +216,9 @@ async fn main() {
                 }
                 _ => load_or_create_device_id(),
             };
+            // Bind the persisted ID to this machine so a copied config file can never
+            // make two different devices share the same ID.
+            store_fingerprint();
             let hostname = get_hostname();
             let env_pw = std::env::var("HYPERDESK_PASSWORD").ok().filter(|s| !s.is_empty());
             let (secret, is_pin) = match password.or(env_pw) {
@@ -223,7 +260,7 @@ async fn main() {
                 .filter(|s| !s.is_empty())
                 .or_else(|| Some(load_or_create_hub_key()));
             let cfg = HostConfig {
-                device_id,
+                device_id: Arc::new(std::sync::RwLock::new(device_id.clone())),
                 hostname,
                 secret,
                 display,
@@ -261,7 +298,7 @@ async fn main() {
             println!("  Listening on ws://{}", bind);
             println!("====================================================");
             let cfg = HostConfig {
-                device_id: "RELAY".to_string(),
+                device_id: Arc::new(std::sync::RwLock::new("RELAY".to_string())),
                 hostname: get_hostname(),
                 secret: String::new(),
                 display: None,

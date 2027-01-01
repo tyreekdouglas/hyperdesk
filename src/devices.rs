@@ -50,6 +50,7 @@ struct OnlineMeta {
     os: String,
     alias: String,
     ip: String,
+    fp: String,
 }
 
 fn now_secs() -> u64 {
@@ -163,7 +164,15 @@ impl DeviceDirectory {
         ok
     }
 
-    pub fn mark_online(&self, id: &str, hostname: String, os: String, alias: String, ip: String) {
+    /// Fingerprint of the machine currently registered online under this ID (empty if unknown).
+    pub fn online_fp(&self, id: &str) -> Option<String> {
+        self.online
+            .lock()
+            .ok()
+            .and_then(|o| o.get(id).map(|m| m.fp.clone()))
+    }
+
+    pub fn mark_online(&self, id: &str, hostname: String, os: String, alias: String, ip: String, fp: String) {
         {
             let mut online = match self.online.lock() {
                 Ok(o) => o,
@@ -176,6 +185,7 @@ impl DeviceDirectory {
                     os: os.clone(),
                     alias: alias.clone(),
                     ip: ip.clone(),
+                    fp: fp.clone(),
                 },
             );
         }
