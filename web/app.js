@@ -21,6 +21,8 @@
     setToken: "",
     access: null,
     accessTimer: null,
+    accessPoll: null,
+    accessBeeped: false,
   };
 
   // --- Theme (bright / dark) ---
@@ -246,9 +248,6 @@
     if (view === "settings") {
       loadSettings();
       loadAccess();
-      if (!state.accessTimer) state.accessTimer = setInterval(() => {
-        if (state.currentView === "settings") loadAccess();
-      }, 3000);
     }
   }
 
@@ -502,7 +501,87 @@
       if (chip) chip.textContent = data.require_approval ? "ON" : "OFF";
       renderPending(data.pending || []);
       renderAllowlist(data.allowed_ids || []);
+      renderApprovalModal(data.pending || []);
     } catch { /* ignore */ }
+  }
+
+  // --- Global approval modal (visible on any tab, any view) ---
+  function renderApprovalModal(list) {
+    const modal = $("approval-modal");
+    if (!modal) return;
+    const box = $("approval-list");
+    const chip = $("approval-count");
+    if (chip) chip.textContent = String(list.length);
+    if (list.length === 0) {
+      modal.classList.add("hidden");
+      if (box) box.innerHTML = "";
+      state.accessBeeped = false;
+      return;
+    }
+    if (box) {
+      box.innerHTML = "";
+      list.forEach((p) => {
+        const item = document.createElement("div");
+        item.className = "approval-item";
+        item.innerHTML = `
+          <div class="approval-item-head">
+            <span class="approval-viewer">${escapeHtml(p.viewer)}</span>
+            <span class="approval-age">${p.age_secs}s</span>
+          </div>
+          <div class="approval-meta">${escapeHtml(p.access)} access • ${escapeHtml(p.ip || "unknown ip")}</div>
+          <div class="approval-actions">
+            <button class="btn-primary btn-sm" data-act="approve">Approve</button>
+            <button class="btn-secondary btn-sm" data-act="remember">Approve &amp; remember</button>
+            <button class="btn-secondary btn-sm" data-act="deny">Deny</button>
+          </div>
+        `;
+        item.querySelectorAll("button[data-act]").forEach((b) => {
+          b.onclick = async (ev) => {
+            ev.stopPropagation();
+            const act = b.dataset.act;
+            const approve = act !== "deny";
+            b.disabled = true;
+            try {
+              const data = await accessApi("decide", { id: p.id, approve, remember: act === "remember" });
+              if (!data.ok) throw new Error(data.error || "Decision failed");
+              toast(approve ? "Connection approved" : "Connection denied");
+              loadAccess();
+            } catch (err) {
+              b.disabled = false;
+              toast(err.message);
+            }
+          };
+        });
+        box.appendChild(item);
+      });
+    }
+    modal.classList.remove("hidden");
+    if (!state.accessBeeped) {
+      state.accessBeeped = true;
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 880;
+        gain.gain.value = 0.08;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.18);
+        setTimeout(() => ctx.close().catch(() => {}), 500);
+      } catch {}
+      toast("Someone is asking to connect to this device");
+    }
+  }
+
+  // Poll approval requests on every view so the prompt always appears.
+  function startAccessPolling() {
+    if (state.accessPoll) return;
+    state.accessPoll = setInterval(() => {
+      const token = state.setToken || state.rdpToken;
+      if (!token) return;
+      loadAccess();
+    }, 2000);
   }
 
   function renderPending(list) {
@@ -908,6 +987,36 @@
     return `${proto}${h}/ws`;
   }
 
+  function showConnOverlay(opts) {
+    const el = $("conn-overlay");
+    if (!el) return;
+    el.classList.remove("hidden");
+    const spin = $("conn-overlay-spin");
+    const icon = $("conn-overlay-icon");
+    const retry = $("conn-overlay-retry");
+    if (opts.spinner) {
+      spin.classList.remove("hidden");
+      icon.classList.add("hidden");
+    } else {
+      spin.classList.add("hidden");
+      icon.classList.remove("hidden");
+    }
+    $("conn-overlay-title").textContent = opts.title || "";
+    $("conn-overlay-text").textContent = opts.text || "";
+    if (opts.onRetry) {
+      retry.classList.remove("hidden");
+      retry.onclick = opts.onRetry;
+    } else {
+      retry.classList.add("hidden");
+    }
+    $("conn-overlay-close").onclick = () => hideConnOverlay();
+  }
+
+  function hideConnOverlay() {
+    const el = $("conn-overlay");
+    if (el) el.classList.add("hidden");
+  }
+
   function openSession(hostInput, password, label, access) {
     const id = `s${state.nextSessionId++}`;
     const url = buildWsUrl(hostInput);
@@ -987,6 +1096,7 @@
     ws.onclose = () => {
       toast(`Session ${sess.label} closed`);
       if (sess.pingTimer) clearInterval(sess.pingTimer);
+      if (sess.durTimer) clearInterval(sess.durTimer);
     };
 
     ws.onerror = () => {
@@ -1019,6 +1129,7 @@
         sess.perms = msg.permissions || { allow_input: true, allow_files: true, allow_terminal: true, allow_clipboard: true, allow_audio: true };
         sess.accessMode = msg.access_mode || sess.accessMode || "full";
         if (!sess.perms.allow_input) sess.viewOnly = true;
+        hideConnOverlay();
         toast(`Authenticated on ${msg.hostname} (${msg.device_id}) — ${sess.accessMode} mode`);
         if (state.activeTab === sess.id) bindSessionToUI(sess);
         $("cs-host").textContent = sess.label || sess.host;
@@ -1030,19 +1141,51 @@
         sess.pendingId = msg.id;
         toast(`Waiting for approval on ${msg.hostname || "host"} — accept it on the host device.`);
         $("cs-host").textContent = `${sess.label || sess.host} — waiting for approval`;
+        showConnOverlay({
+          spinner: true,
+          title: "Waiting for approval…",
+          text: `Someone at ${msg.hostname || "the host device"} must accept this ${msg.access || "full"} access request. Keep this tab open.`,
+          onRetry: () => {
+            hideConnOverlay();
+            openSession(sess.host, sess.password, sess.label, sess.accessMode || "full");
+          },
+        });
         break;
       }
       case "access_result": {
         if (msg.approved) {
           toast("Connection approved — starting session");
+          showConnOverlay({ spinner: true, title: "Approved", text: "Starting the session…" });
         } else {
           toast(`Access denied: ${msg.message}`);
+          showConnOverlay({
+            spinner: false,
+            title: "Connection denied",
+            text: msg.message || "The host denied this connection.",
+            onRetry: () => {
+              hideConnOverlay();
+              openSession(sess.host, sess.password, sess.label, sess.accessMode || "full");
+            },
+          });
           closeSession(sess.id);
         }
         break;
       }
       case "auth_error": {
         toast(`Auth failed: ${msg.message}`);
+        const host = sess.host;
+        const pw = sess.password;
+        const lbl = sess.label;
+        const acc = sess.accessMode;
+        showConnOverlay({
+          spinner: false,
+          title: "Cannot connect",
+          text: msg.message || "Authentication failed.",
+          onRetry: () => {
+            hideConnOverlay();
+            openSession(host, pw, lbl, acc);
+          },
+        });
         closeSession(sess.id);
         break;
       }
@@ -1953,6 +2096,12 @@
 
   applyTheme(currentTheme(), false);
   state.setToken = sessionStorage.getItem("hd_set_token") || "";
+  const apOpen = $("approval-open-settings");
+  if (apOpen) apOpen.onclick = () => {
+    if (state.activeTab !== "lobby") switchTab("lobby");
+    showView("settings");
+  };
+  startAccessPolling();
   loadLocalInfo();
   renderAddressBook();
   initEvents();

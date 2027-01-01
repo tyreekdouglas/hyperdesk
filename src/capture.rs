@@ -249,8 +249,11 @@ impl ScreenCapturer {
 
         if self.synthetic_mode {
             self.render_synthetic_frame(w, h);
-        } else {
-            self.capture_x11_rgba(&mon)?;
+        } else if self.capture_x11_rgba(&mon).is_none() {
+            // X11 capture failed mid-session (SHM/XGetImage error). Never leave the
+            // viewer with a permanently black canvas: paint a status frame instead.
+            self.synthetic_mode = true;
+            self.render_synthetic_frame(w, h);
         }
 
         let cols = w.div_ceil(TILE_SIZE);

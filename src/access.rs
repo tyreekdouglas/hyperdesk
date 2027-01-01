@@ -24,8 +24,9 @@ pub struct AccessPolicy {
 
 impl Default for AccessPolicy {
     fn default() -> Self {
+        // AnyDesk-style: ask before letting an unknown viewer in.
         Self {
-            require_approval: false,
+            require_approval: true,
             allowed_ids: Vec::new(),
         }
     }
@@ -215,6 +216,14 @@ impl AccessState {
             }
         }
         out
+    }
+
+    /// True while the request exists and nobody has decided yet.
+    pub fn has_undecided(&self, id: &str) -> bool {
+        self.pending
+            .lock()
+            .map(|m| m.get(id).map(|p| p.decision.is_none()).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     pub fn forget(&self, id: &str) {

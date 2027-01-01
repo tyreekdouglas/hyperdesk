@@ -290,7 +290,13 @@ async fn handle_connection(
             return Ok(());
         }
         if let Some(dev_id) = path.strip_prefix("/relay/view/") {
-            relay::handle_relay_viewer(stream, crate::devices::percent_decode(dev_id.trim_end_matches('/')), cfg.relay_registry).await;
+            let dev_id = crate::devices::percent_decode(dev_id.trim_end_matches('/'));
+            // A viewer asking for this hub's own Device ID talks to the hub host itself.
+            if dev_id == cfg.id() {
+                handle_ws_session(stream, peer.ip(), cfg).await;
+                return Ok(());
+            }
+            relay::handle_relay_viewer(stream, dev_id, cfg.relay_registry).await;
             return Ok(());
         }
 
@@ -813,6 +819,191 @@ async fn write_http(
     stream.flush().await
 }
 
+/// Locate an executable on PATH without spawning a shell.
+fn which(bin: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Wait for a child process, killing it after `timeout`.
+fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Show a native "allow this connection?" dialog on the host desktop.
+/// Returns `Some(true)` when allowed, `Some(false)` when denied, `None` when no
+/// decision could be collected (no helper installed, no usable display, timeout,
+/// or the dialog crashed). `None` must never be treated as a denial: the web UI
+/// stays the authoritative way to answer.
+/// Cheap liveness check for an X display, so a helper that would only exit with a
+/// Gtk "cannot open display" error (exit code 1 = same as Cancel) is never spawned.
+fn display_reachable(display: &str) -> bool {
+    // ":99" or ":99.0" -> /tmp/.X11-unix/X99
+    let Some(rest) = display.strip_prefix(':') else { return true };
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if num.is_empty() {
+        return true; // remote/unknown form: let the helper decide
+    }
+    let sock = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{}", num));
+    sock.exists()
+}
+
+fn run_desktop_prompt(display: &str, title: &str, text: &str) -> Option<bool> {
+    if !display_reachable(display) {
+        return None;
+    }
+    // (binary, args, exit-code mapping)
+    // zenity:  0 = OK, 1 = Cancel, 5 = timeout, anything else = error
+    // kdialog: 0 = Yes, 1 = No, anything else = error
+    // xmessage: 0 = button "Allow", 1 = button "Deny", anything else = error
+    let candidates: Vec<(&str, Vec<String>, fn(i32) -> Option<bool>)> = vec![
+        (
+            "zenity",
+            vec![
+                "--question".into(),
+                "--title".into(), title.into(),
+                "--text".into(), text.into(),
+                "--ok-label".into(), "Allow".into(),
+                "--cancel-label".into(), "Deny".into(),
+                "--timeout".into(), "60".into(),
+                "--width".into(), "420".into(),
+            ],
+            |code| match code {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            },
+        ),
+        (
+            "kdialog",
+            vec![
+                "--title".into(), title.into(),
+                "--yesno".into(), text.into(),
+                "--timeout".into(), "60".into(),
+            ],
+            |code| match code {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            },
+        ),
+        (
+            "xmessage",
+            vec![
+                "-center".into(),
+                "-title".into(), title.into(),
+                "-buttons".into(), "Allow:0,Deny:1".into(),
+                "-default".into(), "Allow".into(),
+                text.into(),
+            ],
+            |code| match code {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            },
+        ),
+    ];
+
+    for (bin, args, map_code) in candidates {
+        let Some(bin_path) = which(bin) else { continue };
+        let mut cmd = std::process::Command::new(bin_path);
+        cmd.args(&args)
+            .env("DISPLAY", display)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        // Drain stderr on a thread so a chatty helper can never block on the pipe.
+        let mut stderr_pipe = child.stderr.take();
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = std::io::Read::read_to_string(pipe, &mut buf);
+            }
+            buf
+        });
+        let Some(status) = wait_with_timeout(child, Duration::from_secs(65)) else {
+            // Timed out or unkillable: fall through to the web UI.
+            continue;
+        };
+        let stderr = err_reader.join().unwrap_or_default();
+        // A helper that could not reach the display exits with a Gtk/Qt error code
+        // that is numerically identical to "Cancel". Never read that as a denial.
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("cannot open display") || lower.contains("no display name") {
+            continue;
+        }
+        let code = match status.code() {
+            Some(c) => c,
+            None => continue,
+        };
+        if let Some(decision) = map_code(code) {
+            return Some(decision);
+        }
+        // Error code: try the next helper, then give up (no decision).
+    }
+    None
+}
+
+/// Fire-and-forget desktop approval dialog for a pending viewer request.
+fn spawn_desktop_approval_prompt(cfg: HostConfig, id: String, viewer: String, access: String) {
+    let display = cfg
+        .display
+        .clone()
+        .or_else(|| std::env::var("DISPLAY").ok());
+    let Some(display) = display else { return };
+    let title = "HyperDesk — connection request".to_string();
+    let text = format!(
+        "{} requests '{}' access to {} ({})\n\nAllow this connection?",
+        viewer, access, cfg.hostname, cfg.id()
+    );
+    tokio::spawn(async move {
+        let approved = tokio::task::spawn_blocking(move || run_desktop_prompt(&display, &title, &text))
+            .await
+            .unwrap_or(None);
+        // Only apply the desktop answer when nobody has decided through the web UI
+        // while the dialog was open.
+        if cfg.access.has_undecided(&id) {
+            if let Some(ok) = approved {
+                cfg.access.decide(&id, ok, false);
+                println!(
+                    "[HyperDesk] Desktop prompt answered for {}: {}",
+                    viewer,
+                    if ok { "APPROVED" } else { "DENIED" }
+                );
+            }
+        } else if approved.is_some() {
+            println!(
+                "[HyperDesk] Desktop prompt for {} ignored — already decided in the web UI",
+                viewer
+            );
+        }
+    });
+}
+
 pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     peer_ip: std::net::IpAddr,
@@ -889,6 +1080,12 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     if policy.require_approval && !cfg.access.is_allowed(&viewer_id) {
         let access_label = requested_access.clone().unwrap_or_else(|| "full".to_string());
         let pending = cfg.access.create_pending(&viewer_id, &access_label, &peer_ip.to_string());
+        spawn_desktop_approval_prompt(
+            cfg.clone(),
+            pending.id.clone(),
+            viewer_id.clone(),
+            access_label.clone(),
+        );
         let req = ServerMsg::AccessPending {
             id: pending.id.clone(),
             viewer: viewer_id.clone(),

@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=14" />
+  <link rel="stylesheet" href="/style.css?v=15" />
 </head>
 <body>
   <div id="app">
@@ -487,6 +487,20 @@
           <canvas id="cursor-canvas"></canvas>
         </div>
 
+        <!-- Connection overlay: approval wait / auth errors (never leave a black canvas) -->
+        <div id="conn-overlay" class="conn-overlay hidden">
+          <div class="conn-overlay-box">
+            <div id="conn-overlay-spin" class="conn-spin hidden"></div>
+            <div id="conn-overlay-icon" class="conn-overlay-icon">!</div>
+            <h3 id="conn-overlay-title">Connecting…</h3>
+            <p id="conn-overlay-text" class="muted"></p>
+            <div class="btn-row" id="conn-overlay-actions">
+              <button id="conn-overlay-close" class="btn-secondary" type="button">Close</button>
+              <button id="conn-overlay-retry" class="btn-primary" type="button">Retry</button>
+            </div>
+          </div>
+        </div>
+
         <!-- Telemetry HUD -->
         <aside id="telemetry-hud" class="hud">
           <div class="hud-chip"><span>FPS</span><strong id="hud-fps">0</strong></div>
@@ -619,6 +633,21 @@
       </div>
     </div>
 
+    <!-- Connection Approval Modal (shown on every host tab, AnyDesk-style) -->
+    <div id="approval-modal" class="modal hidden">
+      <div class="modal-box approval-box">
+        <div class="drawer-head">
+          <h3>Connection request</h3>
+          <span class="chip" id="approval-count">0</span>
+        </div>
+        <div id="approval-list" class="approval-list"></div>
+        <div class="btn-row" style="padding: 0 18px 4px;">
+          <span class="muted" style="font-size:12px; margin-right:auto;">Requests expire after 60 seconds.</span>
+          <button id="approval-open-settings" class="btn-secondary btn-sm" type="button">Open Settings</button>
+        </div>
+      </div>
+    </div>
+
     <!-- RDP Profile Modal -->
     <div id="rdp-modal" class="modal hidden">
       <div class="modal-box modal-wide">
@@ -688,6 +717,6 @@
     <div id="toast-container" class="toasts"></div>
   </div>
 
-  <script src="/app.js?v=14"></script>
+  <script src="/app.js?v=15"></script>
 </body>
 </html>
