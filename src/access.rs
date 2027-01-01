@@ -41,6 +41,9 @@ pub struct PendingRequest {
     pub created: Instant,
     /// `None` while undecided, `Some(true)` approved, `Some(false)` denied.
     pub decision: Option<bool>,
+    /// Access level the host granted (full/view/file/terminal); `None` = keep the
+    /// level the viewer asked for.
+    pub granted: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,6 +163,7 @@ impl AccessState {
             ip: ip.to_string(),
             created: Instant::now(),
             decision: None,
+            granted: None,
         };
         if let Ok(mut map) = self.pending.lock() {
             map.retain(|_, p| p.created.elapsed() < APPROVAL_TIMEOUT);
@@ -189,10 +193,23 @@ impl AccessState {
 
     /// Resolve a pending request. Returns the viewer identity when found.
     pub fn decide(&self, id: &str, approve: bool, remember: bool) -> Option<PendingRequest> {
+        self.decide_with(id, approve, remember, None)
+    }
+
+    /// Resolve a pending request, optionally overriding the access level the host
+    /// grants (e.g. the viewer asked for full access but the host picks "view").
+    pub fn decide_with(
+        &self,
+        id: &str,
+        approve: bool,
+        remember: bool,
+        access: Option<&str>,
+    ) -> Option<PendingRequest> {
         let mut found = None;
         if let Ok(mut map) = self.pending.lock() {
             if let Some(p) = map.get_mut(id) {
                 p.decision = Some(approve);
+                p.granted = access.map(|a| a.trim().to_ascii_lowercase());
                 found = Some(p.clone());
             }
         }
@@ -205,12 +222,27 @@ impl AccessState {
     }
 
     /// Non-blocking poll used by the WebSocket task.
+    /// `Some(None)` = undecided/timeout entry consumed; `Some(Some(decision))` = decision.
     pub fn poll_decision(&self, id: &str) -> Option<Option<bool>> {
         let mut out = None;
         if let Ok(mut map) = self.pending.lock() {
             if let Some(p) = map.get(id) {
                 if p.decision.is_some() || p.created.elapsed() >= APPROVAL_TIMEOUT {
                     out = Some(p.decision);
+                    map.remove(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Like `poll_decision`, but also returns the access level the host picked.
+    pub fn poll_decision_full(&self, id: &str) -> Option<Option<(bool, Option<String>)>> {
+        let mut out = None;
+        if let Ok(mut map) = self.pending.lock() {
+            if let Some(p) = map.get(id) {
+                if p.decision.is_some() || p.created.elapsed() >= APPROVAL_TIMEOUT {
+                    out = Some(p.decision.map(|d| (d, p.granted.clone())));
                     map.remove(id);
                 }
             }

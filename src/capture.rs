@@ -11,7 +11,7 @@ use image::ColorType;
 use libc::c_void;
 use std::ffi::CString;
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const TILE_SIZE: u32 = 64;
 
@@ -53,6 +53,19 @@ pub struct ScreenCapturer {
     synthetic_mode: bool,
     synthetic_tick: u64,
     start_time: Instant,
+    /// Wall-clock of the last attempt to wake a blanked/DPMS-off display.
+    last_wake: Instant,
+    /// True while the captured frame is uniform black (locked screen or DPMS off).
+    screen_blank: bool,
+    /// True when a keyframe was requested while blank; forces a resend once the
+    /// screen comes back.
+    keyframe_pending: bool,
+    /// Cached session id for `loginctl unlock-session`.
+    session_id: Option<String>,
+    /// Last time the lock state was probed (loginctl is expensive, probe every 3s).
+    last_lock_probe: Instant,
+    /// True when the session reports LockedHint=yes.
+    locked: bool,
 }
 
 unsafe impl Send for ScreenCapturer {}
@@ -108,6 +121,12 @@ impl ScreenCapturer {
                 synthetic_mode: true,
                 synthetic_tick: 0,
                 start_time: Instant::now(),
+                last_wake: Instant::now() - Duration::from_secs(60),
+                screen_blank: false,
+                keyframe_pending: false,
+                session_id: None,
+                last_lock_probe: Instant::now() - Duration::from_secs(10),
+                locked: false,
             };
         }
 
@@ -147,6 +166,12 @@ impl ScreenCapturer {
             synthetic_mode: false,
             synthetic_tick: 0,
             start_time: Instant::now(),
+            last_wake: Instant::now() - Duration::from_secs(60),
+            screen_blank: false,
+            keyframe_pending: false,
+            session_id: None,
+            last_lock_probe: Instant::now() - Duration::from_secs(10),
+            locked: false,
         }
     }
 
@@ -212,6 +237,135 @@ impl ScreenCapturer {
 
     pub fn force_keyframe(&mut self) {
         self.prev_hashes.clear();
+        self.keyframe_pending = true;
+    }
+
+    /// True while the last captured frame was entirely black.
+    pub fn screen_is_blank(&self) -> bool {
+        self.screen_blank
+    }
+
+    /// True when the host session is locked (light-locker / gnome-screensaver /
+    /// logind LockedHint), so callers can explain the black frame.
+    pub fn session_is_locked(&mut self) -> bool {
+        if self.last_lock_probe.elapsed() < Duration::from_secs(3) {
+            return self.locked;
+        }
+        self.last_lock_probe = Instant::now();
+        let sid = match self.session_id.clone() {
+            Some(s) => s,
+            None => {
+                let uid = std::env::var("UID").ok().or_else(|| {
+                    std::process::Command::new("id")
+                        .arg("-u")
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                });
+                let mut found = String::new();
+                if let Some(out) = std::process::Command::new("loginctl")
+                    .arg("list-sessions")
+                    .arg("--no-legend")
+                    .output()
+                    .ok()
+                {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        // SESSION UID USER SEAT TTY ...
+                        if cols.len() >= 2 {
+                            if let Some(ref u) = uid {
+                                if cols[1] == u {
+                                    found = cols[0].to_string();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if found.is_empty() {
+                    return self.locked;
+                }
+                self.session_id = Some(found.clone());
+                found
+            }
+        };
+        if let Ok(out) = std::process::Command::new("loginctl")
+            .arg("show-session")
+            .arg(&sid)
+            .arg("-p")
+            .arg("LockedHint")
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            self.locked = text.contains("lockedhint=yes");
+        }
+        self.locked
+    }
+
+    /// Try to unlock the host session (used when the screen is locked so the remote
+    /// viewer is not stuck on a black frame).
+    fn try_unlock_session(&mut self) {
+        let Some(sid) = self.session_id.clone() else { return };
+        let _ = std::process::Command::new("loginctl")
+            .arg("unlock-session")
+            .arg(&sid)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    /// Nudge a blanked screen (DPMS off / X screensaver / lock screen) back on so
+    /// the remote viewer gets the real desktop instead of a black rectangle.
+    fn wake_display(&mut self) {
+        if self.last_wake.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_wake = Instant::now();
+        let Some(l) = self.libs else { return };
+        unsafe {
+            if let Some(reset) = l.XForceScreenSaver {
+                (reset)(self.dpy, 1); // ScreenSaverReset
+            }
+            if let Some(dpms) = l.DPMSForceLevel {
+                (dpms)(self.dpy, 0); // DPMSModeOn
+            }
+            (l.XFlush)(self.dpy);
+        }
+        if self.session_is_locked() {
+            self.try_unlock_session();
+        }
+        // Also try the system helpers when present; failures are harmless.
+        let _ = std::process::Command::new("xset")
+            .args(["s", "reset", "dpms", "force", "on"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    /// Detect an all-black capture (locked screen, DPMS off, screen saver).
+    fn frame_is_blank(buf: &[u8], w: u32, h: u32) -> bool {
+        if buf.len() < 4 {
+            return false;
+        }
+        // Sample a coarse grid; a real desktop always has non-black pixels.
+        let step_x = (w as usize / 64).max(1) * 4;
+        let step_y = (h as usize / 64).max(1);
+        let mut lit = 0usize;
+        let mut samples = 0usize;
+        for y in (0..h as usize).step_by(step_y) {
+            let row = y * w as usize * 4;
+            for x in (0..w as usize).step_by(step_x) {
+                let i = row + x * 4;
+                if i + 2 >= buf.len() {
+                    break;
+                }
+                samples += 1;
+                if buf[i] as u32 + buf[i + 1] as u32 + buf[i + 2] as u32 > 30 {
+                    lit += 1;
+                }
+            }
+        }
+        samples > 0 && lit == 0
     }
 
     fn ensure_shm(&mut self) {
@@ -249,6 +403,7 @@ impl ScreenCapturer {
 
         if self.synthetic_mode {
             self.render_synthetic_frame(w, h);
+            self.screen_blank = false;
         } else if self.capture_x11_rgba(&mon).is_none() {
             // X11 capture failed mid-session (SHM/XGetImage error). Never leave the
             // viewer with a permanently black canvas: paint a status frame instead.
@@ -256,10 +411,28 @@ impl ScreenCapturer {
             self.render_synthetic_frame(w, h);
         }
 
+        if !self.synthetic_mode {
+            let blank = Self::frame_is_blank(&self.rgba_buf, w, h);
+            if blank {
+                self.screen_blank = true;
+                self.wake_display();
+                // Never send a pure black frame: paint the status grid so the viewer
+                // sees "screen locked / display off" instead of a dead black canvas.
+                self.render_status_frame(w, h);
+            } else if self.screen_blank {
+                // Screen came back: resend everything so the viewer drops the black frame.
+                self.screen_blank = false;
+                self.prev_hashes.clear();
+            }
+        }
+
         let cols = w.div_ceil(TILE_SIZE);
         let rows = h.div_ceil(TILE_SIZE);
         let total_tiles = (cols * rows) as usize;
-        let force_all = self.prev_hashes.len() != total_tiles;
+        let force_all = self.prev_hashes.len() != total_tiles || self.keyframe_pending;
+        if force_all {
+            self.keyframe_pending = false;
+        }
         if force_all {
             self.prev_hashes = vec![0; total_tiles];
         }
@@ -438,6 +611,30 @@ impl ScreenCapturer {
 
             (l.XFree)(cur as *mut c_void);
             Some(CursorPacket { data: pkt })
+        }
+    }
+
+    /// Non-black placeholder drawn while the captured screen is blank (locked
+    /// desktop, DPMS off). Looks different from the idle synthetic frame so the
+    /// viewer can tell the host is locked rather than broken.
+    fn render_status_frame(&mut self, w: u32, h: u32) {
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let border = x < 6 || y < 6 || x + 6 >= w || y + 6 >= h;
+                let stripe = (x / 24 + y / 24) % 2 == 0;
+                let (r, g, b) = if border {
+                    (250, 204, 21)
+                } else if stripe {
+                    (34, 34, 48)
+                } else {
+                    (22, 24, 38)
+                };
+                self.rgba_buf[idx] = r;
+                self.rgba_buf[idx + 1] = g;
+                self.rgba_buf[idx + 2] = b;
+                self.rgba_buf[idx + 3] = 255;
+            }
         }
     }
 

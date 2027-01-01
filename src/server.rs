@@ -413,13 +413,15 @@ async fn handle_connection(
                         let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         let approve = req.get("approve").and_then(|v| v.as_bool()).unwrap_or(false);
                         let remember = req.get("remember").and_then(|v| v.as_bool()).unwrap_or(false);
-                        match cfg.access.decide(id, approve, remember) {
+                        let access = req.get("access").and_then(|v| v.as_str());
+                        match cfg.access.decide_with(id, approve, remember, access) {
                             Some(p) => json!({
                                 "ok": true,
                                 "id": p.id,
                                 "viewer": p.viewer,
                                 "approved": approve,
                                 "remembered": approve && remember,
+                                "access": p.granted.clone().unwrap_or(p.access.clone()),
                             }),
                             None => json!({"ok": false, "error": "Request not found or already handled"}),
                         }
@@ -850,11 +852,6 @@ fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Optio
     }
 }
 
-/// Show a native "allow this connection?" dialog on the host desktop.
-/// Returns `Some(true)` when allowed, `Some(false)` when denied, `None` when no
-/// decision could be collected (no helper installed, no usable display, timeout,
-/// or the dialog crashed). `None` must never be treated as a denial: the web UI
-/// stays the authoritative way to answer.
 /// Cheap liveness check for an X display, so a helper that would only exit with a
 /// Gtk "cannot open display" error (exit code 1 = same as Cancel) is never spawned.
 fn display_reachable(display: &str) -> bool {
@@ -868,42 +865,131 @@ fn display_reachable(display: &str) -> bool {
     sock.exists()
 }
 
-fn run_desktop_prompt(display: &str, title: &str, text: &str) -> Option<bool> {
+/// Result of the native host-side prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromptAnswer {
+    Deny,
+    Allow(String),
+}
+
+// Plain ASCII dashes only: zenity's option parser rejects em dashes in --text.
+const ACCESS_LEVELS: [(&str, &str); 4] = [
+    ("full", "Full access - control keyboard/mouse, files, terminal, clipboard"),
+    ("view", "View only - watch the screen, no input"),
+    ("file", "File transfer only - view + files, no control"),
+    ("terminal", "Terminal only - view + remote shell, no control"),
+];
+
+fn access_label(level: &str) -> &'static str {
+    match level {
+        "view" => "View only",
+        "file" => "File transfer",
+        "terminal" => "Terminal",
+        _ => "Full access",
+    }
+}
+
+/// Show a native "allow this connection?" dialog on the host desktop.
+/// The host picks an access level (Full / View only / Files / Terminal) or denies.
+/// Returns `None` when no decision could be collected (no helper installed, no
+/// usable display, timeout, or the dialog crashed) — never a denial.
+fn run_desktop_prompt(
+    display: &str,
+    title: &str,
+    viewer: &str,
+    requested: &str,
+    hostname: &str,
+) -> Option<PromptAnswer> {
     if !display_reachable(display) {
         return None;
     }
-    // (binary, args, exit-code mapping)
-    // zenity:  0 = OK, 1 = Cancel, 5 = timeout, anything else = error
-    // kdialog: 0 = Yes, 1 = No, anything else = error
-    // xmessage: 0 = button "Allow", 1 = button "Deny", anything else = error
-    let candidates: Vec<(&str, Vec<String>, fn(i32) -> Option<bool>)> = vec![
-        (
-            "zenity",
-            vec![
-                "--question".into(),
-                "--title".into(), title.into(),
-                "--text".into(), text.into(),
-                "--ok-label".into(), "Allow".into(),
-                "--cancel-label".into(), "Deny".into(),
-                "--timeout".into(), "60".into(),
-                "--width".into(), "420".into(),
-            ],
-            |code| match code {
-                0 => Some(true),
-                1 => Some(false),
-                _ => None,
-            },
-        ),
+    let body = format!(
+        "{}\n\n{} wants to connect to {} ({}).\nRequested: {}\n\nChoose what to allow:",
+        viewer,
+        viewer,
+        hostname,
+        requested,
+        access_label(requested)
+    );
+
+    // zenity --list is the only cross-desktop way to offer 4 access levels plus Deny.
+    if let Some(zenity) = which("zenity") {
+        let mut args: Vec<String> = vec![
+            "--list".into(),
+            "--title".into(), title.into(),
+            "--text".into(), body.clone(),
+            "--column".into(), "Access level".into(),
+            "--column".into(), "What the viewer can do".into(),
+            "--hide-column".into(), "1".into(),
+            "--print-column".into(), "1".into(),
+            "--width".into(), "640".into(),
+            "--height".into(), "340".into(),
+            "--ok-label".into(), "Allow".into(),
+            "--cancel-label".into(), "Deny".into(),
+            "--timeout".into(), "60".into(),
+        ];
+        for (key, desc) in ACCESS_LEVELS {
+            args.push(key.into());
+            args.push(format!("{}: {}", access_label(key), desc));
+        }
+        let mut cmd = std::process::Command::new(zenity);
+        cmd.args(&args)
+            .env("DISPLAY", display)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            let mut stderr_pipe = child.stderr.take();
+            let err_reader = std::thread::spawn(move || {
+                let mut buf = String::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    let _ = std::io::Read::read_to_string(pipe, &mut buf);
+                }
+                buf
+            });
+            let mut stdout_pipe = child.stdout.take();
+            let out_reader = std::thread::spawn(move || {
+                let mut buf = String::new();
+                if let Some(ref mut pipe) = stdout_pipe {
+                    let _ = std::io::Read::read_to_string(pipe, &mut buf);
+                }
+                buf
+            });
+            if let Some(status) = wait_with_timeout(child, Duration::from_secs(65)) {
+                let stderr = err_reader.join().unwrap_or_default().to_ascii_lowercase();
+                let stdout = out_reader.join().unwrap_or_default();
+                if !stderr.contains("cannot open display") && !stderr.contains("no display name") {
+                    match status.code() {
+                        // 0 = a row was picked, 1 = Deny, 5 = timeout (no decision).
+                        Some(0) => {
+                            let picked = stdout.trim().lines().next().unwrap_or("").trim().to_ascii_lowercase();
+                            let level = if matches!(picked.as_str(), "full" | "view" | "file" | "terminal") {
+                                picked
+                            } else {
+                                requested.to_string()
+                            };
+                            return Some(PromptAnswer::Allow(level));
+                        }
+                        Some(1) => return Some(PromptAnswer::Deny),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: yes/no dialog (cannot pick a level, so the requested one is kept).
+    let fallback: Vec<(&str, Vec<String>, fn(i32) -> Option<PromptAnswer>)> = vec![
         (
             "kdialog",
             vec![
                 "--title".into(), title.into(),
-                "--yesno".into(), text.into(),
+                "--yesno".into(), body.clone(),
                 "--timeout".into(), "60".into(),
             ],
             |code| match code {
-                0 => Some(true),
-                1 => Some(false),
+                0 => Some(PromptAnswer::Allow(String::new())),
+                1 => Some(PromptAnswer::Deny),
                 _ => None,
             },
         ),
@@ -914,17 +1000,16 @@ fn run_desktop_prompt(display: &str, title: &str, text: &str) -> Option<bool> {
                 "-title".into(), title.into(),
                 "-buttons".into(), "Allow:0,Deny:1".into(),
                 "-default".into(), "Allow".into(),
-                text.into(),
+                body.clone(),
             ],
             |code| match code {
-                0 => Some(true),
-                1 => Some(false),
+                0 => Some(PromptAnswer::Allow(String::new())),
+                1 => Some(PromptAnswer::Deny),
                 _ => None,
             },
         ),
     ];
-
-    for (bin, args, map_code) in candidates {
+    for (bin, args, map_code) in fallback {
         let Some(bin_path) = which(bin) else { continue };
         let mut cmd = std::process::Command::new(bin_path);
         cmd.args(&args)
@@ -936,7 +1021,6 @@ fn run_desktop_prompt(display: &str, title: &str, text: &str) -> Option<bool> {
             Ok(c) => c,
             Err(_) => continue,
         };
-        // Drain stderr on a thread so a chatty helper can never block on the pipe.
         let mut stderr_pipe = child.stderr.take();
         let err_reader = std::thread::spawn(move || {
             let mut buf = String::new();
@@ -946,60 +1030,75 @@ fn run_desktop_prompt(display: &str, title: &str, text: &str) -> Option<bool> {
             buf
         });
         let Some(status) = wait_with_timeout(child, Duration::from_secs(65)) else {
-            // Timed out or unkillable: fall through to the web UI.
             continue;
         };
-        let stderr = err_reader.join().unwrap_or_default();
-        // A helper that could not reach the display exits with a Gtk/Qt error code
-        // that is numerically identical to "Cancel". Never read that as a denial.
-        let lower = stderr.to_ascii_lowercase();
-        if lower.contains("cannot open display") || lower.contains("no display name") {
+        let stderr = err_reader.join().unwrap_or_default().to_ascii_lowercase();
+        if stderr.contains("cannot open display") || stderr.contains("no display name") {
             continue;
         }
         let code = match status.code() {
             Some(c) => c,
             None => continue,
         };
-        if let Some(decision) = map_code(code) {
-            return Some(decision);
+        if let Some(ans) = map_code(code) {
+            return Some(match ans {
+                PromptAnswer::Allow(level) if level.is_empty() => {
+                    PromptAnswer::Allow(requested.to_string())
+                }
+                other => other,
+            });
         }
-        // Error code: try the next helper, then give up (no decision).
     }
     None
 }
 
 /// Fire-and-forget desktop approval dialog for a pending viewer request.
-fn spawn_desktop_approval_prompt(cfg: HostConfig, id: String, viewer: String, access: String) {
+fn spawn_desktop_approval_prompt(
+    cfg: HostConfig,
+    id: String,
+    viewer: String,
+    access: String,
+) {
     let display = cfg
         .display
         .clone()
         .or_else(|| std::env::var("DISPLAY").ok());
     let Some(display) = display else { return };
-    let title = "HyperDesk — connection request".to_string();
-    let text = format!(
-        "{} requests '{}' access to {} ({})\n\nAllow this connection?",
-        viewer, access, cfg.hostname, cfg.id()
-    );
+    let title = "HyperDesk - connection request".to_string();
+    let hostname = cfg.hostname.clone();
+    let prompt_viewer = viewer.clone();
+    let prompt_access = access.clone();
     tokio::spawn(async move {
-        let approved = tokio::task::spawn_blocking(move || run_desktop_prompt(&display, &title, &text))
-            .await
-            .unwrap_or(None);
+        let answer = tokio::task::spawn_blocking(move || {
+            run_desktop_prompt(&display, &title, &prompt_viewer, &prompt_access, &hostname)
+        })
+        .await
+        .unwrap_or(None);
         // Only apply the desktop answer when nobody has decided through the web UI
         // while the dialog was open.
-        if cfg.access.has_undecided(&id) {
-            if let Some(ok) = approved {
-                cfg.access.decide(&id, ok, false);
+        if !cfg.access.has_undecided(&id) {
+            if answer.is_some() {
                 println!(
-                    "[HyperDesk] Desktop prompt answered for {}: {}",
-                    viewer,
-                    if ok { "APPROVED" } else { "DENIED" }
+                    "[HyperDesk] Desktop prompt for {} ignored - request already handled",
+                    viewer
                 );
             }
-        } else if approved.is_some() {
-            println!(
-                "[HyperDesk] Desktop prompt for {} ignored — already decided in the web UI",
-                viewer
-            );
+            return;
+        }
+        match answer {
+            Some(PromptAnswer::Allow(level)) => {
+                cfg.access.decide_with(&id, true, false, Some(&level));
+                println!(
+                    "[HyperDesk] Desktop prompt: {} APPROVED with {} access",
+                    viewer,
+                    access_label(&level)
+                );
+            }
+            Some(PromptAnswer::Deny) => {
+                cfg.access.decide(&id, false, false);
+                println!("[HyperDesk] Desktop prompt: {} DENIED", viewer);
+            }
+            None => {}
         }
     });
 }
@@ -1104,11 +1203,11 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             viewer_id, peer_ip, access_label
         );
         // Wait for the decision, polling every 250 ms for up to APPROVAL_TIMEOUT.
-        let mut decision: Option<bool> = None;
+        let mut decision: Option<(bool, Option<String>)> = None;
         let mut viewer_gone = false;
         for _ in 0..240u32 {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            if let Some(d) = cfg.access.poll_decision(&pending.id) {
+            if let Some(d) = cfg.access.poll_decision_full(&pending.id) {
                 decision = d;
                 break;
             }
@@ -1132,10 +1231,14 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             return;
         }
         cfg.access.forget(&pending.id);
-        let (approved, message) = match decision {
-            Some(true) => (true, "Connection approved".to_string()),
-            Some(false) => (false, "Connection denied by the host".to_string()),
-            None => (false, "Approval timed out".to_string()),
+        let (approved, granted_access, message) = match decision {
+            Some((true, level)) => (
+                true,
+                level,
+                "Connection approved".to_string(),
+            ),
+            Some((false, _)) => (false, None, "Connection denied by the host".to_string()),
+            None => (false, None, "Approval timed out".to_string()),
         };
         let res = ServerMsg::AccessResult {
             approved,
@@ -1150,6 +1253,12 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         if !approved {
             let _ = ws::write_frame(&mut stream, 0x8, &[], false).await;
             return;
+        }
+        // The host may have picked a different level than the viewer asked for.
+        if let Some(level) = granted_access {
+            if matches!(level.as_str(), "full" | "view" | "file" | "terminal") {
+                requested_access = Some(level);
+            }
         }
         println!(
             "[HyperDesk] Viewer {} approved by the host",
@@ -1236,6 +1345,7 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let mut bytes_sent_sec: usize = 0;
     let mut last_dirty: usize = 0;
     let mut last_stat_time = Instant::now();
+    let mut told_blank = false;
 
     loop {
         tokio::select! {
@@ -1248,6 +1358,19 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
                         if ws::write_binary(&mut stream, &pkt).await.is_err() {
                             break;
                         }
+                    }
+                    // Tell the viewer once when the host desktop is locked or the
+                    // display is off, so they know why the picture is not moving.
+                    let blank = capturer.screen_is_blank();
+                    if blank && !told_blank {
+                        told_blank = true;
+                        let n = ServerMsg::Notification {
+                            level: "warn".to_string(),
+                            message: "Host screen is locked or the display is off — the picture updates once it is unlocked.".to_string(),
+                        };
+                        let _ = txt_tx.try_send(serde_json::to_string(&n).unwrap());
+                    } else if !blank && told_blank {
+                        told_blank = false;
                     }
                 }
             }

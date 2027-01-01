@@ -106,6 +106,9 @@ pub struct X11Libs {
     pub XStringToKeysym: unsafe extern "C" fn(*const c_char) -> KeySym,
     pub XKeysymToKeycode: unsafe extern "C" fn(*mut Display, KeySym) -> KeyCode,
     pub XInitThreads: unsafe extern "C" fn() -> Status,
+    pub XForceScreenSaver: Option<unsafe extern "C" fn(*mut Display, c_int) -> c_int>,
+    /// Xext DPMSForceLevel (optional; libXext may not expose it on every build).
+    pub DPMSForceLevel: Option<unsafe extern "C" fn(*mut Display, c_ushort) -> c_int>,
 
     // Xext (MIT-SHM)
     pub XShmQueryExtension: Option<unsafe extern "C" fn(*mut Display) -> Bool>,
@@ -204,6 +207,8 @@ pub fn get_x11() -> Option<&'static X11Libs> {
                 XStringToKeysym: sym(x11, "XStringToKeysym")?,
                 XKeysymToKeycode: sym(x11, "XKeysymToKeycode")?,
                 XInitThreads: sym(x11, "XInitThreads")?,
+                XForceScreenSaver: sym(x11, "XForceScreenSaver"),
+                DPMSForceLevel: sym(xext, "DPMSForceLevel"),
 
                 XShmQueryExtension: sym(xext, "XShmQueryExtension"),
                 XShmCreateImage: sym(xext, "XShmCreateImage"),

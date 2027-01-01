@@ -5,6 +5,14 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // Access levels a host can grant to an incoming viewer.
+  const ACCESS_LEVELS = {
+    full: { label: "Full access", desc: "control keyboard/mouse, files, terminal, clipboard" },
+    view: { label: "View only", desc: "watch the screen, no input" },
+    file: { label: "File transfer", desc: "view + files, no control" },
+    terminal: { label: "Terminal", desc: "view + remote shell, no control" },
+  };
+
   const state = {
     sessions: new Map(), // id -> session object
     activeTab: "lobby",
@@ -523,28 +531,37 @@
       list.forEach((p) => {
         const item = document.createElement("div");
         item.className = "approval-item";
+        const reqLabel = ACCESS_LEVELS[p.access] || ACCESS_LEVELS.full;
         item.innerHTML = `
           <div class="approval-item-head">
             <span class="approval-viewer">${escapeHtml(p.viewer)}</span>
             <span class="approval-age">${p.age_secs}s</span>
           </div>
-          <div class="approval-meta">${escapeHtml(p.access)} access • ${escapeHtml(p.ip || "unknown ip")}</div>
+          <div class="approval-meta">asks for <strong>${escapeHtml(reqLabel.label)}</strong> • ${escapeHtml(p.ip || "unknown ip")}</div>
+          <label class="approval-level-label">Grant this connection:</label>
+          <select class="approval-level" data-role="level">
+            ${Object.entries(ACCESS_LEVELS).map(([k, v]) =>
+              `<option value="${k}"${k === (p.access || "full") ? " selected" : ""}>${escapeHtml(v.label)} — ${escapeHtml(v.desc)}</option>`
+            ).join("")}
+          </select>
           <div class="approval-actions">
-            <button class="btn-primary btn-sm" data-act="approve">Approve</button>
-            <button class="btn-secondary btn-sm" data-act="remember">Approve &amp; remember</button>
+            <button class="btn-primary btn-sm" data-act="approve">Allow</button>
+            <button class="btn-secondary btn-sm" data-act="remember">Allow &amp; remember</button>
             <button class="btn-secondary btn-sm" data-act="deny">Deny</button>
           </div>
         `;
+        const levelSel = item.querySelector('select[data-role="level"]');
         item.querySelectorAll("button[data-act]").forEach((b) => {
           b.onclick = async (ev) => {
             ev.stopPropagation();
             const act = b.dataset.act;
             const approve = act !== "deny";
+            const access = levelSel ? levelSel.value : (p.access || "full");
             b.disabled = true;
             try {
-              const data = await accessApi("decide", { id: p.id, approve, remember: act === "remember" });
+              const data = await accessApi("decide", { id: p.id, approve, remember: act === "remember", access });
               if (!data.ok) throw new Error(data.error || "Decision failed");
-              toast(approve ? "Connection approved" : "Connection denied");
+              toast(approve ? `Connection allowed (${ACCESS_LEVELS[access] ? ACCESS_LEVELS[access].label : access})` : "Connection denied");
               loadAccess();
             } catch (err) {
               b.disabled = false;
@@ -597,28 +614,36 @@
     list.forEach((p) => {
       const card = document.createElement("div");
       card.className = "desk-card";
+      const reqLabel = ACCESS_LEVELS[p.access] || ACCESS_LEVELS.full;
       card.innerHTML = `
         <div class="desk-card-body">
           <div>
             <div class="desk-card-title">${escapeHtml(p.viewer)}</div>
-            <div class="desk-card-sub">${escapeHtml(p.access)} access • ${escapeHtml(p.ip || "unknown ip")} • ${p.age_secs}s</div>
+            <div class="desk-card-sub">asks for ${escapeHtml(reqLabel.label)} • ${escapeHtml(p.ip || "unknown ip")} • ${p.age_secs}s</div>
           </div>
         </div>
+        <select class="approval-level" data-role="level">
+          ${Object.entries(ACCESS_LEVELS).map(([k, v]) =>
+            `<option value="${k}"${k === (p.access || "full") ? " selected" : ""}>${escapeHtml(v.label)}</option>`
+          ).join("")}
+        </select>
         <div class="btn-row">
-          <button class="btn-primary btn-sm" data-act="approve">Approve</button>
-          <button class="btn-secondary btn-sm" data-act="remember">Approve &amp; remember</button>
+          <button class="btn-primary btn-sm" data-act="approve">Allow</button>
+          <button class="btn-secondary btn-sm" data-act="remember">Allow &amp; remember</button>
           <button class="btn-secondary btn-sm" data-act="deny">Deny</button>
         </div>
       `;
+      const levelSel = card.querySelector('select[data-role="level"]');
       card.querySelectorAll("button[data-act]").forEach((b) => {
         b.onclick = async (ev) => {
           ev.stopPropagation();
           const act = b.dataset.act;
           const approve = act !== "deny";
+          const access = levelSel ? levelSel.value : (p.access || "full");
           try {
-            const data = await accessApi("decide", { id: p.id, approve, remember: act === "remember" });
+            const data = await accessApi("decide", { id: p.id, approve, remember: act === "remember", access });
             if (!data.ok) throw new Error(data.error || "Decision failed");
-            toast(approve ? "Connection approved" : "Connection denied");
+            toast(approve ? "Connection allowed" : "Connection denied");
             loadAccess();
           } catch (err) {
             toast(err.message);

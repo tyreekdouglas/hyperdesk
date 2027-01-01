@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=15" />
+  <link rel="stylesheet" href="/style.css?v=16" />
 </head>
 <body>
   <div id="app">
@@ -338,7 +338,7 @@
               <h2>Connection Approval</h2>
               <span class="chip" id="acc-approval-chip">OFF</span>
             </div>
-            <p class="card-sub">AnyDesk-style prompt: when on, a viewer who is not on the allowlist must be approved here before the session starts.</p>
+            <p class="card-sub">When ON, anyone who is not on the trusted list must be allowed here (or on the host desktop) before the session starts. You can pick which access level to grant for each request.</p>
             <label class="save-chip" style="display:inline-flex; align-items:center; gap:8px;">
               <input id="acc-approval-toggle" type="checkbox" />
               <span>Require approval for new viewers</span>
@@ -367,7 +367,7 @@
               <h2>Connection Mode</h2>
               <span class="chip" id="set-anon-chip">PASSWORD</span>
             </div>
-            <p class="card-sub">AnyDesk-style mode: when enabled, anyone who knows this device's ID can connect without a password. Keep it off unless you trust the network.</p>
+            <p class="card-sub">When enabled, anyone who knows this device's ID can connect without a password. Keep it off unless you trust the network.</p>
             <label class="save-chip" style="display:inline-flex; align-items:center; gap:8px;">
               <input id="set-anon-toggle" type="checkbox" />
               <span>Allow connect by ID without password</span>
@@ -633,7 +633,7 @@
       </div>
     </div>
 
-    <!-- Connection Approval Modal (shown on every host tab, AnyDesk-style) -->
+    <!-- Connection approval modal (shown on every host tab) -->
     <div id="approval-modal" class="modal hidden">
       <div class="modal-box approval-box">
         <div class="drawer-head">
@@ -717,6 +717,6 @@
     <div id="toast-container" class="toasts"></div>
   </div>
 
-  <script src="/app.js?v=15"></script>
+  <script src="/app.js?v=16"></script>
 </body>
 </html>
