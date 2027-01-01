@@ -766,13 +766,15 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
 
     // Wait for Auth message
     let mut authed = false;
+    let mut requested_access: Option<String> = None;
     while let Ok(Some(msg)) = ws::read_frame(&mut stream).await {
         match msg {
             WsMessage::Text(txt) => {
-                if let Ok(ClientMsg::Auth { response, client_name }) = serde_json::from_str(&txt) {
+                if let Ok(ClientMsg::Auth { response, client_name, access }) = serde_json::from_str(&txt) {
                     let anon_ok = cfg.allow_anon() && response.trim().is_empty();
                     if anon_ok || auth::verify_hmac_response(&cfg.secret(), &nonce, &response) {
                         cfg.rate_limiter.record_success(peer_ip);
+                        requested_access = access;
                         println!(
                             "[HyperDesk] Authenticated viewer {} ({}){}",
                             peer_ip,
@@ -800,6 +802,39 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         return;
     }
 
+    // Access mode requested by the viewer, clamped by the host's own permissions.
+    // "view" = watch only, "file" = view + file transfer, "terminal" = view + PTY,
+    // "full" (default) = everything the host allows.
+    let access_mode = requested_access
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "view" | "file" | "terminal" | "full"))
+        .unwrap_or_else(|| "full".to_string());
+    let mut perms = cfg.permissions.clone();
+    match access_mode.as_str() {
+        "view" => {
+            perms.allow_input = false;
+            perms.allow_files = false;
+            perms.allow_terminal = false;
+            perms.allow_clipboard = false;
+            perms.allow_audio = true;
+        }
+        "file" => {
+            perms.allow_input = false;
+            perms.allow_terminal = false;
+        }
+        "terminal" => {
+            perms.allow_input = false;
+            perms.allow_files = false;
+        }
+        _ => {}
+    }
+    println!(
+        "[HyperDesk] Session access mode '{}' from {} (input={} files={} terminal={} clipboard={} audio={})",
+        access_mode, peer_ip,
+        perms.allow_input, perms.allow_files, perms.allow_terminal, perms.allow_clipboard, perms.allow_audio
+    );
+
     let mut capturer = ScreenCapturer::new(cfg.display.as_deref());
     let injector = InputInjector::new(cfg.display.as_deref());
     let mut pty_mgr = PtyManager::new();
@@ -813,7 +848,8 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         device_id: cfg.id(),
         hostname: cfg.hostname.clone(),
         monitors: capturer.monitors().to_vec(),
-        permissions: cfg.permissions.clone(),
+        permissions: perms.clone(),
+        access_mode: access_mode.clone(),
         screen_w: active_mon.width,
         screen_h: active_mon.height,
     };
@@ -916,80 +952,80 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
                                 ClientMsg::KeyFrame => {
                                     capturer.force_keyframe();
                                 }
-                                ClientMsg::MouseMove { x, y } if cfg.permissions.allow_input => {
+                                ClientMsg::MouseMove { x, y } if perms.allow_input => {
                                     let mon = capturer.active_monitor();
                                     injector.mouse_move(mon.x + x, mon.y + y);
                                 }
-                                ClientMsg::MouseButton { button, down, x, y } if cfg.permissions.allow_input => {
+                                ClientMsg::MouseButton { button, down, x, y } if perms.allow_input => {
                                     let mon = capturer.active_monitor();
                                     injector.mouse_button(button, down, mon.x + x, mon.y + y);
                                 }
-                                ClientMsg::MouseScroll { dx, dy } if cfg.permissions.allow_input => {
+                                ClientMsg::MouseScroll { dx, dy } if perms.allow_input => {
                                     injector.mouse_scroll(dx, dy);
                                 }
-                                ClientMsg::KeyEvent { key, code, down } if cfg.permissions.allow_input => {
+                                ClientMsg::KeyEvent { key, code, down } if perms.allow_input => {
                                     injector.key_event(&key, &code, down);
                                 }
-                                ClientMsg::TypeText { text } if cfg.permissions.allow_input => {
+                                ClientMsg::TypeText { text } if perms.allow_input => {
                                     injector.type_text(&text);
                                 }
-                                ClientMsg::SpecialCombo { combo } if cfg.permissions.allow_input => {
+                                ClientMsg::SpecialCombo { combo } if perms.allow_input => {
                                     injector.special_combo(&combo);
                                 }
-                                ClientMsg::ClipboardSet { text } if cfg.permissions.allow_clipboard => {
+                                ClientMsg::ClipboardSet { text } if perms.allow_clipboard => {
                                     clipboard.set_text(&text);
                                 }
-                                ClientMsg::ClipboardGet if cfg.permissions.allow_clipboard => {
+                                ClientMsg::ClipboardGet if perms.allow_clipboard => {
                                     let text = clipboard.get_text();
                                     let resp = serde_json::to_string(&ServerMsg::ClipboardData { text }).unwrap();
                                     let _ = txt_tx.try_send(resp);
                                 }
-                                ClientMsg::PtyOpen { cols, rows } if cfg.permissions.allow_terminal => {
+                                ClientMsg::PtyOpen { cols, rows } if perms.allow_terminal => {
                                     if let Some(sid) = pty_mgr.open(cols, rows, bin_tx.clone()) {
                                         let resp = serde_json::to_string(&ServerMsg::PtyOpened { session_id: sid }).unwrap();
                                         let _ = txt_tx.try_send(resp);
                                     }
                                 }
-                                ClientMsg::PtyInput { session_id, data } if cfg.permissions.allow_terminal => {
+                                ClientMsg::PtyInput { session_id, data } if perms.allow_terminal => {
                                     pty_mgr.write(session_id, data.as_bytes());
                                 }
-                                ClientMsg::PtyResize { session_id, cols, rows } if cfg.permissions.allow_terminal => {
+                                ClientMsg::PtyResize { session_id, cols, rows } if perms.allow_terminal => {
                                     pty_mgr.resize(session_id, cols, rows);
                                 }
-                                ClientMsg::PtyClose { session_id } if cfg.permissions.allow_terminal => {
+                                ClientMsg::PtyClose { session_id } if perms.allow_terminal => {
                                     pty_mgr.close(session_id);
                                     let resp = serde_json::to_string(&ServerMsg::PtyClosed { session_id }).unwrap();
                                     let _ = txt_tx.try_send(resp);
                                 }
-                                ClientMsg::FileList { path } if cfg.permissions.allow_files => {
+                                ClientMsg::FileList { path } if perms.allow_files => {
                                     let resp = serde_json::to_string(&file_mgr.list_dir(&path)).unwrap();
                                     let _ = txt_tx.try_send(resp);
                                 }
-                                ClientMsg::FileDownload { transfer_id, path } if cfg.permissions.allow_files => {
+                                ClientMsg::FileDownload { transfer_id, path } if perms.allow_files => {
                                     file_mgr.start_download(transfer_id, path, bin_tx.clone());
                                 }
-                                ClientMsg::FileUploadStart { transfer_id, path, .. } if cfg.permissions.allow_files => {
+                                ClientMsg::FileUploadStart { transfer_id, path, .. } if perms.allow_files => {
                                     let resp = serde_json::to_string(&file_mgr.upload_start(transfer_id, &path)).unwrap();
                                     let _ = txt_tx.try_send(resp);
                                 }
-                                ClientMsg::FileUploadChunk { transfer_id, data_b64, is_last } if cfg.permissions.allow_files => {
+                                ClientMsg::FileUploadChunk { transfer_id, data_b64, is_last } if perms.allow_files => {
                                     if let Some(res) = file_mgr.upload_chunk(transfer_id, &data_b64, is_last) {
                                         let _ = txt_tx.try_send(serde_json::to_string(&res).unwrap());
                                     }
                                 }
-                                ClientMsg::FileMkdir { path } if cfg.permissions.allow_files => {
+                                ClientMsg::FileMkdir { path } if perms.allow_files => {
                                     let resp = serde_json::to_string(&file_mgr.mkdir(&path)).unwrap();
                                     let _ = txt_tx.try_send(resp);
                                 }
-                                ClientMsg::FileDelete { path } if cfg.permissions.allow_files => {
+                                ClientMsg::FileDelete { path } if perms.allow_files => {
                                     let resp = serde_json::to_string(&file_mgr.delete(&path)).unwrap();
                                     let _ = txt_tx.try_send(resp);
                                 }
-                                ClientMsg::FileRename { from, to } if cfg.permissions.allow_files => {
+                                ClientMsg::FileRename { from, to } if perms.allow_files => {
                                     let resp = serde_json::to_string(&file_mgr.rename(&from, &to)).unwrap();
                                     let _ = txt_tx.try_send(resp);
                                 }
-                                ClientMsg::AudioToggle { enabled } if cfg.permissions.allow_audio => {
+                                ClientMsg::AudioToggle { enabled } if perms.allow_audio => {
                                     if enabled {
                                         let ok = audio.start(bin_tx.clone());
                                         let msg = if ok { "Audio stream started" } else { "parec/PulseAudio not available" };

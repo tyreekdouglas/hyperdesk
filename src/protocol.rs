@@ -91,6 +91,10 @@ pub enum ClientMsg {
     Auth {
         response: String,
         client_name: Option<String>,
+        /// Requested access level: "full" (default), "view", "file", "terminal".
+        /// The host intersects it with its own configured permissions.
+        #[serde(default)]
+        access: Option<String>,
     },
     /// Stream quality & codec settings
     StreamConfig {
@@ -151,6 +155,9 @@ pub enum ServerMsg {
         hostname: String,
         monitors: Vec<MonitorInfo>,
         permissions: Permissions,
+        /// Effective access mode granted for this session.
+        #[serde(default)]
+        access_mode: String,
         screen_w: u32,
         screen_h: u32,
     },

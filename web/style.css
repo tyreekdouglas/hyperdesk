@@ -474,6 +474,7 @@ svg { flex: none; }
 .tb-icon-btn.active { background: rgba(14, 142, 233, 0.24); border-color: var(--tv-blue); color: #7dd3fc; }
 .tb-icon-btn.recording { background: rgba(220, 38, 38, 0.25); border-color: var(--red-2); color: #fca5a5; animation: pulse 1.2s infinite; }
 .tb-icon-btn.danger { color: #fca5a5; }
+.tb-icon-btn:disabled, .tb-icon-btn.disabled { opacity: .32; cursor: not-allowed; filter: grayscale(1); }
 .tb-icon-btn.danger:hover { background: rgba(220, 38, 38, 0.3); border-color: var(--red-2); color: #fff; }
 
 /* Drawers */

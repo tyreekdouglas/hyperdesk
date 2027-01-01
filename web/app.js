@@ -789,7 +789,7 @@
     return `${proto}${h}/ws`;
   }
 
-  function openSession(hostInput, password, label) {
+  function openSession(hostInput, password, label, access) {
     const id = `s${state.nextSessionId++}`;
     const url = buildWsUrl(hostInput);
     const ws = new WebSocket(url);
@@ -811,6 +811,8 @@
       screenH: 720,
       monitors: [],
       viewOnly: false,
+      accessMode: access || "full",
+      perms: null,
       scaleMode: "fit",
       codec: "auto",
       fps: 30,
@@ -881,7 +883,12 @@
       case "auth_challenge": {
         const viewerId = getOrCreateViewerId();
         const response = sess.password && sess.password.trim() ? hmacSha256Hex(sess.password, msg.nonce) : "";
-        sess.ws.send(JSON.stringify({ type: "auth", response, client_name: `Web-${viewerId}` }));
+        sess.ws.send(JSON.stringify({
+          type: "auth",
+          response,
+          client_name: `Web-${viewerId}`,
+          access: sess.accessMode || "full",
+        }));
         break;
       }
       case "auth_ok": {
@@ -890,7 +897,10 @@
         sess.screenH = msg.screen_h || 720;
         sess.offscreen.width = sess.screenW;
         sess.offscreen.height = sess.screenH;
-        toast(`Authenticated on ${msg.hostname} (${msg.device_id})`);
+        sess.perms = msg.permissions || { allow_input: true, allow_files: true, allow_terminal: true, allow_clipboard: true, allow_audio: true };
+        sess.accessMode = msg.access_mode || sess.accessMode || "full";
+        if (!sess.perms.allow_input) sess.viewOnly = true;
+        toast(`Authenticated on ${msg.hostname} (${msg.device_id}) — ${sess.accessMode} mode`);
         if (state.activeTab === sess.id) bindSessionToUI(sess);
         $("cs-host").textContent = sess.label || sess.host;
         $("conn-status-bar").classList.remove("hidden");
@@ -1097,6 +1107,7 @@
     $("sel-scale").value = sess.scaleMode;
     $("btn-viewonly").classList.toggle("active", sess.viewOnly);
     $("btn-audio").classList.toggle("active", sess.audioEnabled);
+    applyPermsToUI(sess);
 
     resizeStageCanvas(sess);
     $("screen-canvas").getContext("2d").drawImage(sess.offscreen, 0, 0);
@@ -1220,7 +1231,32 @@
     $("cs-duration").textContent = formatDuration(sess.startTime ? Date.now() - sess.startTime : 0);
     $("cs-rtt").textContent = `${sess.rttMs} ms`;
     $("cs-fps").textContent = sess.telemetry ? sess.telemetry.fps.toFixed(0) : "0";
-    $("cs-mode").textContent = sess.viewOnly ? "View" : "Full";
+    $("cs-mode").textContent = accessLabel(sess);
+  }
+
+  function applyPermsToUI(sess) {
+    const p = sess.perms || { allow_input: true, allow_files: true, allow_terminal: true, allow_clipboard: true, allow_audio: true };
+    const set = (id, allowed) => {
+      const el = $(id);
+      if (!el) return;
+      el.disabled = !allowed;
+      el.classList.toggle("disabled", !allowed);
+      el.title = allowed ? el.title.replace(/ \(blocked.*\)$/, "") : `${el.title.replace(/ \(blocked.*\)$/, "")} (blocked by host)`;
+    };
+    set("btn-files", p.allow_files !== false);
+    set("btn-terminal", p.allow_terminal !== false);
+    set("btn-clipboard", p.allow_clipboard !== false);
+    set("btn-audio", p.allow_audio !== false);
+    set("btn-viewonly", p.allow_input !== false);
+    set("btn-cad", p.allow_input !== false);
+  }
+
+  function accessLabel(sess) {
+    const p = sess.perms || {};
+    if (sess.accessMode === "view" || (p.allow_input === false && p.allow_files === false && p.allow_terminal === false)) return "View";
+    if (sess.accessMode === "file") return "File transfer";
+    if (sess.accessMode === "terminal") return "Terminal";
+    return sess.viewOnly ? "View" : "Full";
   }
 
   function activeSession() {
@@ -1466,7 +1502,8 @@
           renderAddressBook();
         }
       }
-      openSession(host, pass, label);
+      const access = $("conn-access") ? $("conn-access").value : "full";
+      openSession(host, pass, label, access);
     };
 
     $("btn-connect-local").onclick = () => {
@@ -1544,9 +1581,13 @@
     $("btn-viewonly").onclick = () => {
       const s = activeSession();
       if (!s) return;
+      if (s.perms && s.perms.allow_input === false) {
+        toast("View-only: this session was opened without input control");
+        return;
+      }
       s.viewOnly = !s.viewOnly;
       $("btn-viewonly").classList.toggle("active", s.viewOnly);
-      $("cs-mode").textContent = s.viewOnly ? "View" : "Full";
+      $("cs-mode").textContent = accessLabel(s);
     };
 
     $("btn-cad").onclick = () => {
