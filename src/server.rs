@@ -31,7 +31,7 @@ const APP_JS: &str = include_str!("../web/app.js");
 pub struct HostConfig {
     pub device_id: Arc<std::sync::RwLock<String>>,
     pub hostname: String,
-    pub secret: String,
+    pub secret: Arc<std::sync::RwLock<String>>,
     pub display: Option<String>,
     pub permissions: Permissions,
     pub relay_registry: RelayRegistry,
@@ -40,10 +40,59 @@ pub struct HostConfig {
     pub api_tokens: Arc<ApiTokens>,
     pub devices: Arc<DeviceDirectory>,
     pub hub_key: Option<String>,
-    pub alias: Option<String>,
+    pub alias: Arc<std::sync::RwLock<String>>,
+    /// True when this process runs the hub/relay itself (started without --relay).
+    pub is_hub: bool,
 }
 
 impl HostConfig {
+    /// Current unattended access password (also the API unlock password).
+    pub fn secret(&self) -> String {
+        self.secret.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Change the password at runtime and persist it so it survives a restart.
+    pub fn set_secret(&self, new_secret: &str) {
+        let pw = new_secret.trim().to_string();
+        if pw.is_empty() {
+            return;
+        }
+        if let Ok(mut w) = self.secret.write() {
+            *w = pw.clone();
+        }
+        let dir = config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("host_password"), &pw);
+        let _ = std::fs::set_permissions(
+            dir.join("host_password"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        );
+    }
+
+    /// Device display name, if configured.
+    pub fn alias_name(&self) -> Option<String> {
+        self.alias
+            .read()
+            .ok()
+            .map(|g| g.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Set the display name at runtime and persist it.
+    pub fn set_alias(&self, new_alias: &str) {
+        let a = new_alias.trim().to_string();
+        if let Ok(mut w) = self.alias.write() {
+            *w = a.clone();
+        }
+        let dir = config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if a.is_empty() {
+            let _ = std::fs::remove_file(dir.join("alias"));
+        } else {
+            let _ = std::fs::write(dir.join("alias"), &a);
+        }
+    }
+
     /// Current Device ID (may change at runtime when the hub detects an ID collision).
     pub fn id(&self) -> String {
         self.device_id
@@ -62,13 +111,18 @@ impl HostConfig {
         if let Ok(mut w) = self.device_id.write() {
             *w = id.clone();
         }
-        let dir = std::env::var("HOME")
-            .map(|h| std::path::PathBuf::from(h).join(".config/hyperdesk"))
-            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/hyperdesk"));
+        let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("device_id"), &id);
         let _ = std::fs::write(dir.join("device_fp"), crate::auth::machine_fingerprint());
     }
+}
+
+/// `~/.config/hyperdesk` (falls back to `/tmp/hyperdesk` when HOME is unset).
+pub fn config_dir() -> std::path::PathBuf {
+    std::env::var("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".config/hyperdesk"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/hyperdesk"))
 }
 
 pub async fn run_server(bind: &str, cfg: HostConfig) -> std::io::Result<()> {
@@ -242,7 +296,7 @@ async fn handle_connection(
                 }
                 let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let pw = body_json.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                if !cfg.secret.is_empty() && rdp::constant_time_eq(pw.as_bytes(), cfg.secret.as_bytes()) {
+                if !cfg.secret().is_empty() && rdp::constant_time_eq(pw.as_bytes(), cfg.secret().as_bytes()) {
                     cfg.rate_limiter.record_success(peer.ip());
                     let token = cfg.api_tokens.issue();
                     let resp = json!({ "ok": true, "token": token }).to_string();
@@ -251,6 +305,54 @@ async fn handle_connection(
                     cfg.rate_limiter.record_failure(peer.ip());
                     write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Invalid host password"}"#).await?;
                 }
+                return Ok(());
+            }
+            "/api/settings" => {
+                if !cfg.api_tokens.valid(&bearer) {
+                    write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                    return Ok(());
+                }
+                let req: Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let resp = json!({"ok": false, "error": format!("Invalid JSON: {}", e)}).to_string();
+                        write_http(&mut stream, "400 Bad Request", "application/json", resp.as_bytes()).await?;
+                        return Ok(());
+                    }
+                };
+                let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = match action {
+                    "password" => {
+                        let current = req.get("current").and_then(|v| v.as_str()).unwrap_or("");
+                        let new_pw = req.get("new").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !rdp::constant_time_eq(current.as_bytes(), cfg.secret().as_bytes()) {
+                            json!({"ok": false, "error": "Current password is incorrect"})
+                        } else if new_pw.len() < 6 {
+                            json!({"ok": false, "error": "New password must be at least 6 characters"})
+                        } else {
+                            cfg.set_secret(new_pw);
+                            cfg.api_tokens.revoke_all();
+                            println!("[HyperDesk] Access password changed from the UI for {}", cfg.id());
+                            json!({"ok": true, "message": "Password updated"})
+                        }
+                    }
+                    "alias" => {
+                        let alias = req.get("alias").and_then(|v| v.as_str()).unwrap_or("");
+                        if alias.trim().len() > 64 {
+                            json!({"ok": false, "error": "Device name is too long (max 64)"})
+                        } else {
+                            cfg.set_alias(alias);
+                            json!({"ok": true, "alias": cfg.alias_name().unwrap_or_else(|| cfg.hostname.clone())})
+                        }
+                    }
+                    _ => json!({"ok": false, "error": format!("Unknown action: {}", action)}),
+                };
+                let status = if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
+                write_http(&mut stream, status, "application/json", resp.to_string().as_bytes()).await?;
                 return Ok(());
             }
             "/api/rdp" => {
@@ -340,14 +442,32 @@ async fn handle_connection(
                 "display": display,
                 "x11_loaded": x11_ok,
                 "rdp_client": rdp::find_freerdp(),
-                "is_hub": cfg.hub_key.is_some(),
+                "is_hub": cfg.is_hub,
+            })
+            .to_string();
+            write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
+        }
+        "/api/settings" => {
+            let authed = cfg.api_tokens.valid(&bearer);
+            if !authed {
+                write_http(&mut stream, "401 Unauthorized", "application/json", br#"{"ok":false,"error":"Unauthorized. Unlock with host password."}"#).await?;
+                return Ok(());
+            }
+            let body = json!({
+                "ok": true,
+                "device_id": cfg.id(),
+                "alias": cfg.alias_name().unwrap_or_else(|| cfg.hostname.clone()),
+                "hostname": cfg.hostname,
+                "is_hub": cfg.is_hub,
+                "password_is_pin": cfg.secret().len() == 6 && cfg.secret().chars().all(|c| c.is_ascii_digit()),
+                "min_password_len": 6,
             })
             .to_string();
             write_http(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
         }
         "/api/devices" => {
             let authed = cfg.api_tokens.valid(&bearer);
-            let local_alias = cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone());
+            let local_alias = cfg.alias_name().unwrap_or_else(|| cfg.hostname.clone());
             let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
             let mut list = cfg.devices.list(Some((
                 cfg.id(),
@@ -385,7 +505,7 @@ async fn handle_connection(
                 "hub_url": base,
                 "hub_key": key,
                 "device_id": cfg.id(),
-                "alias": cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone()),
+                "alias": cfg.alias_name().unwrap_or_else(|| cfg.hostname.clone()),
                 "register_command": cmd,
             })
             .to_string();
@@ -449,7 +569,7 @@ fn public_base_url(host_header: &str) -> String {
 }
 
 fn handle_device_action(cfg: &HostConfig, action: &str, req: &Value) -> Value {
-    let local_alias = cfg.alias.clone().unwrap_or_else(|| cfg.hostname.clone());
+    let local_alias = cfg.alias_name().unwrap_or_else(|| cfg.hostname.clone());
     let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
     let list_now = |cfg: &HostConfig| -> Vec<crate::devices::PublicDevice> {
         cfg.devices.list(Some((
@@ -622,7 +742,7 @@ pub async fn handle_ws_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         match msg {
             WsMessage::Text(txt) => {
                 if let Ok(ClientMsg::Auth { response, client_name }) = serde_json::from_str(&txt) {
-                    if auth::verify_hmac_response(&cfg.secret, &nonce, &response) {
+                    if auth::verify_hmac_response(&cfg.secret(), &nonce, &response) {
                         cfg.rate_limiter.record_success(peer_ip);
                         println!(
                             "[HyperDesk] Authenticated viewer {} ({})",

@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/style.css?v=10" />
+  <link rel="stylesheet" href="/style.css?v=11" />
 </head>
 <body>
   <div id="app">
@@ -41,6 +41,10 @@
         <button id="nav-devices" class="nav-item" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="12" height="10" rx="1.8"/><path d="M6 17.5h5M8.5 13.5v4"/><rect x="16.5" y="8.5" width="5" height="11" rx="1.5"/><path d="M18.5 16.5h1"/></svg>
           <span>Devices</span>
+        </button>
+        <button id="nav-settings" class="nav-item" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+          <span>Settings</span>
         </button>
         <button id="nav-rdp" class="nav-item" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg>
@@ -104,16 +108,23 @@
             <p class="card-sub">Someone can connect to this computer</p>
 
             <div class="field-block id-block">
-              <div class="field-label"><span class="tv-id-icon">◉</span> This Host ID <span class="chip" id="local-role-chip">HOST</span></div>
+              <div class="field-label"><span class="tv-id-icon">◉</span> Your Device ID <span class="chip" id="local-role-chip">DEVICE</span></div>
               <div class="id-row">
-                <span id="local-device-id" class="desk-id-value tv-id">--- --- ---</span>
-                <button id="btn-copy-id" class="icon-btn" title="Copy Host Device ID">
+                <span id="viewer-device-id-value" class="desk-id-value tv-id">--- --- ---</span>
+                <button id="btn-copy-id" class="icon-btn" title="Copy your Device ID">
                   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 </button>
               </div>
-              <div class="desk-hostname" id="local-hostname">Loading host info...</div>
               <div class="desk-hostname" id="viewer-device-id" style="margin-top:4px; color:#0e8ee9;"></div>
-              <div class="desk-hostname" id="local-id-note" style="margin-top:4px;">Each device generates its own ID — open this page from another machine to see that machine's ID.</div>
+              <div class="desk-hostname" id="local-id-note" style="margin-top:4px;">Unique per browser/device. This HP and your laptop each get a different ID.</div>
+            </div>
+
+            <div class="field-block id-block" style="margin-top:-6px;">
+              <div class="field-label"><span class="tv-id-icon">◉</span> Host Machine ID <span class="chip" id="local-host-chip">HOST</span></div>
+              <div class="id-row">
+                <span id="local-device-id" class="desk-id-value" style="font-size:24px;">--- --- ---</span>
+              </div>
+              <div class="desk-hostname" id="local-hostname">Loading host info...</div>
             </div>
 
             <div class="pw-block">
@@ -258,6 +269,83 @@
               <span class="count-pill" id="dev-count">0</span>
             </div>
             <div id="dev-list" class="rdp-profile-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ============ SETTINGS (per device) ============ -->
+      <section id="settings-view" class="page-view hidden">
+        <div class="rdp-head">
+          <div>
+            <h2>Settings</h2>
+            <p class="muted">Set the access password and name for <b>this device only</b>. Other devices keep their own password.</p>
+          </div>
+        </div>
+
+        <section id="set-lock" class="tv-card rdp-lock">
+          <div class="lock-icon">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </div>
+          <h3>Unlock Settings</h3>
+          <p class="muted">Enter this device's access password to change it.</p>
+          <form id="set-unlock-form" class="rdp-unlock-form">
+            <div class="input-wrap">
+              <input id="set-pw" type="password" placeholder="This device's access password" required />
+            </div>
+            <button type="submit" class="btn-primary">Unlock</button>
+          </form>
+          <div id="set-lock-err" class="form-error"></div>
+        </section>
+
+        <div id="set-content" class="hidden">
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Device Identity</h2>
+              <span class="chip" id="set-role-chip">DEVICE</span>
+            </div>
+            <div class="field-block id-block">
+              <div class="field-label">Device ID</div>
+              <div class="id-row">
+                <span id="set-device-id" class="desk-id-value tv-id">--- --- ---</span>
+              </div>
+              <div class="desk-hostname" id="set-hostname">—</div>
+            </div>
+            <form id="set-alias-form" class="tv-form">
+              <label class="field-block">
+                <span class="field-label">Device name (alias)</span>
+                <div class="input-wrap"><input id="set-alias" type="text" placeholder="My Laptop" maxlength="64" /></div>
+              </label>
+              <div class="btn-row end">
+                <button type="submit" class="btn-primary">Save name</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="tv-card">
+            <div class="card-head">
+              <h2>Access Password</h2>
+            </div>
+            <p class="card-sub">Password used to connect to this device and to unlock Devices / RDP Manager / Settings here.</p>
+            <form id="set-pw-form" class="tv-form">
+              <label class="field-block">
+                <span class="field-label">Current password</span>
+                <div class="input-wrap"><input id="set-current" type="password" placeholder="Current access password" required autocomplete="current-password" /></div>
+              </label>
+              <div class="form-two">
+                <label class="field-block">
+                  <span class="field-label">New password</span>
+                  <div class="input-wrap"><input id="set-new" type="password" placeholder="At least 6 characters" required minlength="6" autocomplete="new-password" /></div>
+                </label>
+                <label class="field-block">
+                  <span class="field-label">Repeat new password</span>
+                  <div class="input-wrap"><input id="set-confirm" type="password" placeholder="Repeat new password" required minlength="6" autocomplete="new-password" /></div>
+                </label>
+              </div>
+              <div class="btn-row end">
+                <button type="submit" class="btn-primary">Change password</button>
+              </div>
+              <div id="set-pw-msg" class="form-error"></div>
+            </form>
           </section>
         </div>
       </section>
@@ -546,6 +634,6 @@
     <div id="toast-container" class="toasts"></div>
   </div>
 
-  <script src="/app.js?v=10"></script>
+  <script src="/app.js?v=11"></script>
 </body>
 </html>

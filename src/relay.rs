@@ -251,7 +251,7 @@ async fn connect_relay(target: &RelayTarget, cfg: &HostConfig) -> Result<RelayCo
     };
 
     // Register host with metadata so the hub directory can list this device.
-    let alias = cfg.alias.clone().unwrap_or_default();
+    let alias = cfg.alias_name().unwrap_or_default();
     let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
     let fp = crate::auth::machine_fingerprint();
     let path = format!(

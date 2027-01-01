@@ -130,6 +130,20 @@ fn load_or_create_device_id() -> String {
     id
 }
 
+fn load_host_password() -> Option<String> {
+    fs::read_to_string(config_dir().join("host_password"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn load_alias() -> Option<String> {
+    fs::read_to_string(config_dir().join("alias"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn load_or_create_hub_key() -> String {
     let dir = std::env::var("HOME")
         .map(|h| PathBuf::from(h).join(".config/hyperdesk"))
@@ -221,7 +235,9 @@ async fn main() {
             store_fingerprint();
             let hostname = get_hostname();
             let env_pw = std::env::var("HYPERDESK_PASSWORD").ok().filter(|s| !s.is_empty());
-            let (secret, is_pin) = match password.or(env_pw) {
+            let stored_pw = load_host_password();
+            // Priority: --password > stored (changed in the UI) > env > generated PIN.
+            let (secret, is_pin) = match password.or(stored_pw).or(env_pw) {
                 Some(p) => (p, false),
                 None => (generate_pin(), true),
             };
@@ -262,7 +278,7 @@ async fn main() {
             let cfg = HostConfig {
                 device_id: Arc::new(std::sync::RwLock::new(device_id.clone())),
                 hostname,
-                secret,
+                secret: Arc::new(std::sync::RwLock::new(secret)),
                 display,
                 permissions: Permissions {
                     allow_input: !view_only,
@@ -277,7 +293,14 @@ async fn main() {
                 api_tokens: Arc::new(rdp::ApiTokens::new()),
                 devices: Arc::new(devices::DeviceDirectory::new()),
                 hub_key: hub_key.clone(),
-                alias: alias.or_else(|| std::env::var("HYPERDESK_ALIAS").ok()).filter(|s| !s.is_empty()),
+                alias: Arc::new(std::sync::RwLock::new(
+                    alias
+                        .or_else(load_alias)
+                        .or_else(|| std::env::var("HYPERDESK_ALIAS").ok())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_default(),
+                )),
+                is_hub: relay_url.is_none(),
             };
 
             if let Some(r_url) = relay_url {
@@ -300,7 +323,7 @@ async fn main() {
             let cfg = HostConfig {
                 device_id: Arc::new(std::sync::RwLock::new("RELAY".to_string())),
                 hostname: get_hostname(),
-                secret: String::new(),
+                secret: Arc::new(std::sync::RwLock::new(String::new())),
                 display: None,
                 permissions: Permissions::default(),
                 relay_registry: relay::new_registry(),
@@ -309,7 +332,8 @@ async fn main() {
                 api_tokens: Arc::new(rdp::ApiTokens::new()),
                 devices: Arc::new(devices::DeviceDirectory::new()),
                 hub_key: None,
-                alias: None,
+                alias: Arc::new(std::sync::RwLock::new(String::new())),
+                is_hub: true,
             };
             if let Err(e) = server::run_server(&bind, cfg).await {
                 eprintln!("[HyperDesk Relay] Fatal error: {}", e);

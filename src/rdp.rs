@@ -439,6 +439,13 @@ impl ApiTokens {
         map.contains_key(token)
     }
 
+    /// Invalidate every issued token (used after the access password changes).
+    pub fn revoke_all(&self) {
+        if let Ok(mut map) = self.tokens.lock() {
+            map.clear();
+        }
+    }
+
     pub fn revoke(&self, token: &str) {
         if let Ok(mut map) = self.tokens.lock() {
             map.remove(token);

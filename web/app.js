@@ -17,6 +17,8 @@
     rdpModalProfile: null,
     devices: [],
     hubInfo: null,
+    settings: null,
+    setToken: "",
   };
 
   // --- Theme (bright / dark) ---
@@ -146,7 +148,12 @@
   // --- Lobby & Address Book ---
   async function loadLocalInfo() {
     const viewerId = getOrCreateViewerId();
-    $("viewer-device-id").textContent = `This Browser ID: ${viewerId}`;
+    const vidEl = $("viewer-device-id-value");
+    if (vidEl) {
+      vidEl.textContent = viewerId.replace(/-/g, " ");
+      vidEl.dataset.raw = viewerId;
+    }
+    $("viewer-device-id").textContent = `Saved in this browser — copy it to connect to this device.`;
     $("viewer-device-id").dataset.raw = viewerId;
     try {
       const res = await fetch("/api/info");
@@ -155,12 +162,11 @@
       $("local-device-id").dataset.raw = info.device_id;
       const roleChip = $("local-role-chip");
       if (roleChip) {
-        const isHubHost = info.is_hub === true;
-        roleChip.textContent = isHubHost ? "HUB HOST" : "HOST";
-        roleChip.title = isHubHost
-          ? "This machine runs the hub/relay. Every other device has its own ID."
-          : "Device ID of this machine (unique per install).";
+        roleChip.textContent = "UNIQUE";
+        roleChip.title = "This browser/device ID is unique — it is not the host machine ID.";
       }
+      const hostChip = $("local-host-chip");
+      if (hostChip) hostChip.textContent = info.is_hub === true ? "HUB HOST" : "HOST";
       const disp = info.display ? `display ${info.display}` : "no display";
       $("local-hostname").textContent = `Host: ${info.hostname} (${location.host}) • ${info.arch} • ${disp}`;
       $("local-os-chip").textContent = info.os.toUpperCase();
@@ -228,11 +234,14 @@
     $("nav-rc").classList.toggle("active", view === "rc");
     $("nav-devices").classList.toggle("active", view === "devices");
     $("nav-rdp").classList.toggle("active", view === "rdp");
+    $("nav-settings").classList.toggle("active", view === "settings");
     $("rc-view").classList.toggle("hidden", view !== "rc");
     $("devices-view").classList.toggle("hidden", view !== "devices");
     $("rdp-view").classList.toggle("hidden", view !== "rdp");
+    $("settings-view").classList.toggle("hidden", view !== "settings");
     if (view === "rdp") loadRdp();
     if (view === "devices") loadDevices();
+    if (view === "settings") loadSettings();
   }
 
   // --- Multi-Device Hub / Devices Directory ---
@@ -389,6 +398,79 @@
       toast("Device removed");
     } catch (e) {
       toast(`Delete failed: ${e.message}`);
+    }
+  }
+
+  // --- Per-device Settings (password + alias) ---
+  function showSetLock(errMsg) {
+    $("set-lock").classList.remove("hidden");
+    $("set-content").classList.add("hidden");
+    $("set-lock-err").textContent = errMsg || "";
+  }
+
+  function showSetContent() {
+    $("set-lock").classList.add("hidden");
+    $("set-content").classList.remove("hidden");
+  }
+
+  async function setLogin(password) {
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) throw new Error(data.error || "Login failed");
+    state.setToken = data.token;
+    state.rdpToken = data.token;
+    sessionStorage.setItem("hd_set_token", data.token);
+    sessionStorage.setItem("hd_api_token", data.token);
+  }
+
+  async function settingsApi(action, payload) {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${state.setToken || state.rdpToken}`,
+      },
+      body: JSON.stringify({ action, ...(payload || {}) }),
+    });
+    if (res.status === 401) {
+      showSetLock("Session expired. Unlock again.");
+      throw new Error("Unauthorized");
+    }
+    return res.json().catch(() => ({ ok: false, error: "Invalid server response" }));
+  }
+
+  async function loadSettings() {
+    const token = state.setToken || state.rdpToken;
+    if (!token) {
+      showSetLock("");
+      return;
+    }
+    try {
+      const res = await fetch("/api/settings", {
+        headers: { "Authorization": `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        showSetLock("Unlock to change this device's password.");
+        return;
+      }
+      const data = await res.json();
+      if (!data.ok) {
+        showSetLock(data.error || "");
+        return;
+      }
+      state.settings = data;
+      $("set-device-id").textContent = String(data.device_id || "").replace(/-/g, " ");
+      $("set-device-id").dataset.raw = data.device_id || "";
+      $("set-hostname").textContent = `Host: ${data.hostname} (${location.host})`;
+      $("set-role-chip").textContent = data.is_hub ? "HUB HOST" : "DEVICE";
+      if (!$("set-alias").value) $("set-alias").value = data.alias || "";
+      showSetContent();
+    } catch {
+      showSetLock("");
     }
   }
 
@@ -1179,6 +1261,66 @@
       if (state.activeTab !== "lobby") switchTab("lobby");
       showView("rdp");
     };
+    $("nav-settings").onclick = () => {
+      if (state.activeTab !== "lobby") switchTab("lobby");
+      showView("settings");
+    };
+
+    $("set-unlock-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const pw = $("set-pw").value;
+      $("set-lock-err").textContent = "";
+      try {
+        await setLogin(pw);
+        $("set-pw").value = "";
+        await loadSettings();
+      } catch (err) {
+        $("set-lock-err").textContent = err.message;
+      }
+    };
+
+    $("set-alias-form").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const data = await settingsApi("alias", { alias: $("set-alias").value });
+        if (!data.ok) throw new Error(data.error || "Save failed");
+        $("set-alias").value = data.alias || "";
+        toast("Device name updated");
+        loadLocalInfo();
+      } catch (err) {
+        toast(`Save failed: ${err.message}`);
+      }
+    };
+
+    $("set-pw-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const msg = $("set-pw-msg");
+      msg.textContent = "";
+      const current = $("set-current").value;
+      const next = $("set-new").value;
+      const confirm = $("set-confirm").value;
+      if (next !== confirm) {
+        msg.textContent = "New passwords do not match";
+        return;
+      }
+      try {
+        const data = await settingsApi("password", { current, new: next });
+        if (!data.ok) throw new Error(data.error || "Change failed");
+        msg.textContent = "";
+        $("set-current").value = "";
+        $("set-new").value = "";
+        $("set-confirm").value = "";
+        // Old tokens are tied to the old password: force a re-unlock everywhere.
+        state.rdpToken = "";
+        state.setToken = "";
+        sessionStorage.removeItem("hd_api_token");
+        sessionStorage.removeItem("hd_set_token");
+        toast("Password updated for this device");
+        showSetLock("");
+      } catch (err) {
+        msg.textContent = err.message;
+      }
+    };
 
     $("dev-unlock-form").onsubmit = async (e) => {
       e.preventDefault();
@@ -1312,7 +1454,10 @@
     };
 
     $("btn-copy-id").onclick = () => {
-      const raw = $("local-device-id").dataset.raw || $("local-device-id").textContent;
+      const raw =
+        $("viewer-device-id-value").dataset.raw ||
+        $("local-device-id").dataset.raw ||
+        $("local-device-id").textContent;
       navigator.clipboard?.writeText(raw).catch(() => {});
       toast(`Copied ID: ${raw}`);
     };
@@ -1582,6 +1727,7 @@
   }
 
   applyTheme(currentTheme(), false);
+  state.setToken = sessionStorage.getItem("hd_set_token") || "";
   loadLocalInfo();
   renderAddressBook();
   initEvents();
@@ -1594,6 +1740,9 @@
     }
     if (state.currentView === "devices" && !$("devices-view").classList.contains("hidden")) {
       loadDevices();
+    }
+    if (state.currentView === "settings" && !$("settings-view").classList.contains("hidden")) {
+      loadSettings();
     }
   }, 5000);
 })();
