@@ -246,48 +246,15 @@ impl ScreenCapturer {
     }
 
     /// True when the host session is locked (light-locker / gnome-screensaver /
-    /// logind LockedHint), so callers can explain the black frame.
+    /// logind LockedHint). light-locker does not always set LockedHint, so the
+    /// capture path also probes the captured frame itself.
     pub fn session_is_locked(&mut self) -> bool {
         if self.last_lock_probe.elapsed() < Duration::from_secs(3) {
             return self.locked;
         }
         self.last_lock_probe = Instant::now();
-        let sid = match self.session_id.clone() {
-            Some(s) => s,
-            None => {
-                let uid = std::env::var("UID").ok().or_else(|| {
-                    std::process::Command::new("id")
-                        .arg("-u")
-                        .output()
-                        .ok()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                });
-                let mut found = String::new();
-                if let Some(out) = std::process::Command::new("loginctl")
-                    .arg("list-sessions")
-                    .arg("--no-legend")
-                    .output()
-                    .ok()
-                {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let cols: Vec<&str> = line.split_whitespace().collect();
-                        // SESSION UID USER SEAT TTY ...
-                        if cols.len() >= 2 {
-                            if let Some(ref u) = uid {
-                                if cols[1] == u {
-                                    found = cols[0].to_string();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if found.is_empty() {
-                    return self.locked;
-                }
-                self.session_id = Some(found.clone());
-                found
-            }
+        let Some(sid) = self.ensure_session_id() else {
+            return self.locked;
         };
         if let Ok(out) = std::process::Command::new("loginctl")
             .arg("show-session")
@@ -302,10 +269,49 @@ impl ScreenCapturer {
         self.locked
     }
 
+    /// Make sure `self.session_id` is filled (loginctl list-sessions for this uid).
+    fn ensure_session_id(&mut self) -> Option<String> {
+        if let Some(sid) = self.session_id.clone() {
+            return Some(sid);
+        }
+        let uid = std::env::var("UID").ok().or_else(|| {
+            std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        });
+        let mut found = String::new();
+        if let Some(out) = std::process::Command::new("loginctl")
+            .arg("list-sessions")
+            .arg("--no-legend")
+            .output()
+            .ok()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 2 {
+                    if let Some(ref u) = uid {
+                        if cols[1] == u {
+                            found = cols[0].to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        self.session_id = Some(found.clone());
+        Some(found)
+    }
+
     /// Try to unlock the host session (used when the screen is locked so the remote
-    /// viewer is not stuck on a black frame).
+    /// viewer is not stuck on a black frame). `loginctl unlock-session` also works
+    /// for light-locker when it never sets LockedHint.
     fn try_unlock_session(&mut self) {
-        let Some(sid) = self.session_id.clone() else { return };
+        let Some(sid) = self.ensure_session_id() else { return };
         let _ = std::process::Command::new("loginctl")
             .arg("unlock-session")
             .arg(&sid)
@@ -331,9 +337,9 @@ impl ScreenCapturer {
             }
             (l.XFlush)(self.dpy);
         }
-        if self.session_is_locked() {
-            self.try_unlock_session();
-        }
+        // Always try to unlock: light-locker can cover the screen without setting
+        // LockedHint, so checking logind first would skip the unlock.
+        self.try_unlock_session();
         // Also try the system helpers when present; failures are harmless.
         let _ = std::process::Command::new("xset")
             .args(["s", "reset", "dpms", "force", "on"])

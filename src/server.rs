@@ -889,6 +889,79 @@ fn access_label(level: &str) -> &'static str {
     }
 }
 
+/// Wake the host screen and dismiss a lock screen before showing a prompt, so the
+/// dialog is actually visible on the host desktop instead of hidden behind it.
+fn wake_host_screen(display: &str) {
+    // 1. logind unlock (works for light-locker even when it never sets LockedHint).
+    if let Ok(out) = std::process::Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .output()
+    {
+        let uid = std::env::var("UID").ok().or_else(|| {
+            std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        });
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 2 {
+                if let Some(ref u) = uid {
+                    if cols[1] == u {
+                        let _ = std::process::Command::new("loginctl")
+                            .args(["unlock-session", cols[0]])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // 2. DPMS / screensaver on (if xset exists).
+    let _ = std::process::Command::new("xset")
+        .args(["s", "reset", "dpms", "force", "on"])
+        .env("DISPLAY", display)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Repeatedly raise a window with the given title so it stays above a lock screen
+/// that may reappear while the dialog is open.
+fn raise_window_loop(display: &str, title: &str) {
+    let display = display.to_string();
+    let title = title.to_string();
+    std::thread::spawn(move || {
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(700));
+            if let Ok(out) = std::process::Command::new("wmctrl")
+                .args(["-l"])
+                .env("DISPLAY", &display)
+                .output()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if line.contains(&title) {
+                        if let Some(id) = line.split_whitespace().next() {
+                            let _ = std::process::Command::new("wmctrl")
+                                .args(["-i", "-a", id])
+                                .env("DISPLAY", &display)
+                                .status();
+                            let _ = std::process::Command::new("xdotool")
+                                .args(["windowraise", id])
+                                .env("DISPLAY", &display)
+                                .status();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Show a native "allow this connection?" dialog on the host desktop.
 /// The host picks an access level (Full / View only / Files / Terminal) or denies.
 /// Returns `None` when no decision could be collected (no helper installed, no
@@ -903,6 +976,8 @@ fn run_desktop_prompt(
     if !display_reachable(display) {
         return None;
     }
+    wake_host_screen(display);
+    raise_window_loop(display, title);
     let body = format!(
         "{}\n\n{} wants to connect to {} ({}).\nRequested: {}\n\nChoose what to allow:",
         viewer,
@@ -971,10 +1046,22 @@ fn run_desktop_prompt(
                             return Some(PromptAnswer::Allow(level));
                         }
                         Some(1) => return Some(PromptAnswer::Deny),
-                        _ => {}
+                        other => {
+                            println!(
+                                "[HyperDesk] zenity exited with {:?} (stderr: {})",
+                                other,
+                                stderr.lines().next().unwrap_or("")
+                            );
+                        }
                     }
+                } else {
+                    println!("[HyperDesk] zenity cannot open display: {}", stderr.trim());
                 }
+            } else {
+                println!("[HyperDesk] zenity timed out");
             }
+        } else {
+            println!("[HyperDesk] failed to spawn zenity");
         }
     }
 
