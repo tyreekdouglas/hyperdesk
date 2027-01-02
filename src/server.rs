@@ -1046,6 +1046,12 @@ fn run_desktop_prompt(
                             return Some(PromptAnswer::Allow(level));
                         }
                         Some(1) => return Some(PromptAnswer::Deny),
+                        // 5 = --timeout elapsed without a decision: do NOT fall through
+                        // to the yes/no fallback, that would just prompt again.
+                        Some(5) => {
+                            println!("[HyperDesk] zenity prompt timed out (no decision)");
+                            return None;
+                        }
                         other => {
                             println!(
                                 "[HyperDesk] zenity exited with {:?} (stderr: {})",
